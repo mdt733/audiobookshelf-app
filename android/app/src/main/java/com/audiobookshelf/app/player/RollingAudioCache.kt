@@ -2,6 +2,10 @@ package com.audiobookshelf.app.player
 
 import android.content.Context
 import android.net.Uri
+import android.net.ConnectivityManager
+import com.audiobookshelf.app.data.DownloadUsingCellularSetting
+import com.audiobookshelf.app.data.StreamingUsingCellularSetting
+import com.audiobookshelf.app.device.DeviceManager
 import com.audiobookshelf.app.data.PlaybackSession
 import com.google.android.exoplayer2.C
 import com.google.android.exoplayer2.ExoPlayer
@@ -57,6 +61,17 @@ internal class RollingAudioCache(
   }
 
   private val disk = getCache(context)
+  private val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+  private fun canPrefetch(): Boolean {
+    // The normal player retains its existing streaming permission handling.
+    // Automatic additional transfers must never override a metered-data choice.
+    if (connectivity.activeNetwork == null) return false
+    if (!connectivity.isActiveNetworkMetered) return true
+    val settings = DeviceManager.deviceData.deviceSettings ?: return false
+    return settings.streamingUsingCellular == StreamingUsingCellularSetting.ALWAYS &&
+        settings.downloadUsingCellular == DownloadUsingCellularSetting.ALWAYS
+  }
   private val scope = listOf(session.serverConnectionConfigId, session.serverAddress, session.userId)
   private val sessionId = session.id
   private data class Track(val uri: Uri, val key: String, val size: Long, val duration: Long)
@@ -177,6 +192,10 @@ internal class RollingAudioCache(
   suspend fun prefetch(player: ExoPlayer) {
     val buffer = ByteArray(64 * 1024)
     while (currentCoroutineContext().isActive) {
+      if (!canPrefetch()) {
+        delay(3000)
+        continue
+      }
       val index = player.currentMediaItemIndex
       if (player.playbackState != Player.STATE_READY || !player.playWhenReady ||
           index !in tracks.indices ||
@@ -191,8 +210,9 @@ internal class RollingAudioCache(
       var remaining = AHEAD_MS
       var byteBudget = FORWARD_BUDGET
       for (i in index until tracks.size) {
-        val from = if (i == index) position else 0L
         val duration = tracks[i].duration
+        val from = if (i == index) position.coerceIn(0, duration.coerceAtLeast(0)) else 0L
+        if (duration <= from) continue
         val end = minOf(duration, from + remaining)
         val planned = range(i, from, end) ?: break
         planned.let {
@@ -210,7 +230,8 @@ internal class RollingAudioCache(
       var rewindTime = BEHIND_MS
       var rewindBytes = REWIND_BUDGET
       for (i in index downTo 0) {
-        val end = if (i == index) position else tracks[i].duration
+        val end = if (i == index) position.coerceIn(0, tracks[i].duration.coerceAtLeast(0)) else tracks[i].duration
+        if (end <= 0) continue
         val start = (end - rewindTime).coerceAtLeast(0)
         range(i, start, end)?.let {
           val capped = it.copy(start = maxOf(it.start, it.end - rewindBytes))
@@ -254,6 +275,7 @@ internal class RollingAudioCache(
       if (reservation.isCached) continue
       boundedCache.releaseHoleSpan(reservation)
 
+      val before = disk.getCachedBytes(range.track.key, position, length)
       val source = factory.createDataSource()
       try {
         source.open(DataSpec.Builder().setUri(range.track.uri).setPosition(position)
@@ -269,7 +291,9 @@ internal class RollingAudioCache(
       } finally {
         source.close()
       }
-      return true
+      // A foreground reader may have won the reservation between our probe
+      // and open(). Do not report progress or spin on an uncached bypass read.
+      return disk.getCachedBytes(range.track.key, position, length) > before
     }
     return false
   }
