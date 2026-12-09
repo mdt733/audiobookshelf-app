@@ -1,0 +1,226 @@
+package com.audiobookshelf.app.player
+
+import android.content.Context
+import android.net.Uri
+import com.audiobookshelf.app.data.PlaybackSession
+import com.google.android.exoplayer2.C
+import com.google.android.exoplayer2.ExoPlayer
+import com.google.android.exoplayer2.MediaItem
+import com.google.android.exoplayer2.Player
+import com.google.android.exoplayer2.database.StandaloneDatabaseProvider
+import com.google.android.exoplayer2.extractor.ExtractorOutput
+import com.google.android.exoplayer2.extractor.ExtractorsFactory
+import com.google.android.exoplayer2.extractor.SeekMap
+import com.google.android.exoplayer2.source.BundledExtractorsAdapter
+import com.google.android.exoplayer2.source.ProgressiveMediaExtractor
+import com.google.android.exoplayer2.source.ProgressiveMediaSource
+import com.google.android.exoplayer2.upstream.DataReader
+import com.google.android.exoplayer2.upstream.DataSource
+import com.google.android.exoplayer2.upstream.DataSpec
+import com.google.android.exoplayer2.upstream.LoadErrorHandlingPolicy
+import com.google.android.exoplayer2.upstream.cache.*
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+
+/** A bounded, opportunistic disk cache for direct-play streams only. */
+internal class RollingAudioCache(
+    context: Context,
+    session: PlaybackSession,
+    private val mediaItems: List<MediaItem>,
+    upstream: DataSource.Factory
+) {
+  companion object {
+    private const val CHUNK = 1024L * 1024
+    private const val AHEAD_MS = 120 * 60 * 1000L
+    private const val BEHIND_MS = 10 * 60 * 1000L
+    private var sharedCache: SimpleCache? = null
+
+    // One SimpleCache per process. In-flight reads can finish when a service is
+    // replaced, without racing a second instance opening the same directory.
+    @Synchronized
+    private fun getCache(context: Context): SimpleCache =
+        sharedCache ?: SimpleCache(
+            File(context.cacheDir, "streaming-audio"),
+            LeastRecentlyUsedCacheEvictor(256L * 1024 * 1024),
+            StandaloneDatabaseProvider(context.applicationContext)
+        ).also { sharedCache = it }
+  }
+
+  private val disk = getCache(context)
+  private val scope = "${session.serverConnectionConfigId}:${session.userId}:${session.id}"
+  private data class Track(val uri: Uri, val key: String, val size: Long, val duration: Long)
+  private fun key(uri: Uri): String =
+      MessageDigest.getInstance("SHA-256")
+          .digest("$scope:$uri".toByteArray(Charsets.UTF_8))
+          .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+  private val tracks = mediaItems.mapIndexed { index, item ->
+    val uri = requireNotNull(item.localConfiguration).uri
+    val track = session.audioTracks[index]
+    Track(uri, key(uri), track.metadata?.size ?: C.LENGTH_UNSET.toLong(), track.durationMs)
+  }
+  private val keys = tracks.associate { it.uri to it.key }
+  private val seekMaps = ConcurrentHashMap<Int, SeekMap>()
+
+  init {
+    // Direct-play tracks are the original files. Supply their known length so
+    // limiting hole reservations does not hide the resource length from Exo.
+    for (track in tracks) {
+      if (track.size > 0 &&
+          ContentMetadata.getContentLength(disk.getContentMetadata(track.key)) == C.LENGTH_UNSET.toLong()) {
+        disk.applyContentMetadataMutations(track.key,
+            ContentMetadataMutations.setContentLength(ContentMetadataMutations(), track.size))
+      }
+    }
+  }
+
+  // Exo normally reserves an entire uncached tail. Limit reservations when the
+  // file length is known so playback and prefetch can cache disjoint ranges.
+  private val boundedCache = object : Cache by disk {
+    private fun bounded(key: String, length: Long): Long {
+      if (ContentMetadata.getContentLength(disk.getContentMetadata(key)) == C.LENGTH_UNSET.toLong()) {
+        return length
+      }
+      return if (length == C.LENGTH_UNSET.toLong()) CHUNK else minOf(length, CHUNK)
+    }
+    override fun startReadWriteNonBlocking(key: String, position: Long, length: Long): CacheSpan? =
+        disk.startReadWriteNonBlocking(key, position, bounded(key, length))
+    override fun startReadWrite(key: String, position: Long, length: Long): CacheSpan =
+        disk.startReadWrite(key, position, bounded(key, length))
+  }
+
+  private val factory = CacheDataSource.Factory()
+      .setCache(boundedCache)
+      .setUpstreamDataSourceFactory(upstream)
+      .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+      .setCacheKeyFactory { spec -> keys[spec.uri] ?: key(spec.uri) }
+
+  fun mediaSource(index: Int, extractors: ExtractorsFactory, retry: LoadErrorHandlingPolicy): ProgressiveMediaSource {
+    // Wrap the adapter rather than the individual extractors, preserving Exo's
+    // format detection and its special MP3 seeking behaviour.
+    val extractorFactory = ProgressiveMediaExtractor.Factory {
+      val adapter = BundledExtractorsAdapter(extractors)
+      object : ProgressiveMediaExtractor by adapter {
+        override fun init(reader: DataReader, uri: Uri, headers: Map<String, List<String>>,
+                          position: Long, length: Long, output: ExtractorOutput) {
+          val wrapped = object : ExtractorOutput by output {
+            override fun seekMap(seekMap: SeekMap) {
+              output.seekMap(seekMap)
+              seekMaps[index] = seekMap
+            }
+          }
+          adapter.init(reader, uri, headers, position, length, wrapped)
+        }
+      }
+    }
+    return ProgressiveMediaSource.Factory(factory, extractorFactory)
+        .setLoadErrorHandlingPolicy(retry).createMediaSource(mediaItems[index])
+  }
+
+  private data class Range(val track: Track, val start: Long, val end: Long)
+
+  private fun range(index: Int, start: Long, end: Long): Range? {
+    val track = tracks[index]
+    val size = ContentMetadata.getContentLength(disk.getContentMetadata(track.key))
+    if (size <= 0 || track.duration <= 0 || end <= start) return null
+    val map = seekMaps[index]
+    if (map != null && map.isSeekable && map.javaClass.simpleName != "IndexSeeker") {
+      val from = if (start == 0L) 0L else map.getSeekPoints(start * 1000).first.position
+      val to = if (end >= track.duration) size else
+        map.getSeekPoints(end * 1000).second.position + CHUNK
+      return Range(track, from.coerceIn(0, size), to.coerceIn(0, size))
+    }
+    // A future track has no extractor yet. A prefix based on its average rate
+    // is only speculative; playback itself never seeks using this estimate.
+    if (start == 0L) {
+      val to = if (end >= track.duration) size else
+        (size.toDouble() * end / track.duration).toLong() + CHUNK
+      return Range(track, 0, to.coerceIn(0, size))
+    }
+    return null
+  }
+
+  /** Run on the player's application thread; only byte transfers run on IO. */
+  suspend fun prefetch(player: ExoPlayer) {
+    val buffer = ByteArray(64 * 1024)
+    while (currentCoroutineContext().isActive) {
+      val index = player.currentMediaItemIndex
+      if (player.playbackState != Player.STATE_READY || !player.playWhenReady ||
+          index !in tracks.indices ||
+          (player.bufferedPosition - player.currentPosition < 15_000 &&
+              tracks[index].duration - player.currentPosition > 15_000)) {
+        delay(2000)
+        continue
+      }
+
+      val position = player.currentPosition
+      val ranges = mutableListOf<Range>()
+      var remaining = AHEAD_MS
+      for (i in index until tracks.size) {
+        val from = if (i == index) position else 0L
+        val duration = tracks[i].duration
+        val end = minOf(duration, from + remaining)
+        range(i, from, end)?.let { if (it.end > it.start) ranges.add(it) }
+        remaining -= (end - from).coerceAtLeast(0)
+        if (remaining <= 0) break
+      }
+      // Forward audio has priority. Fill a recent rewind gap only afterwards.
+      range(index, (position - BEHIND_MS).coerceAtLeast(0), position)
+          ?.let { if (it.end > it.start) ranges.add(it) }
+
+      val result = withContext(Dispatchers.IO) {
+        try {
+          ranges.any { fillOne(it, buffer) }
+        } catch (_: IOException) {
+          false // The player owns error reporting; prefetch is best effort.
+        }
+      }
+      delay(if (result) 100 else 3000)
+    }
+  }
+
+  private fun fillOne(range: Range, buffer: ByteArray): Boolean {
+    var position = range.start
+    while (position < range.end) {
+      val span = disk.getCachedLength(range.track.key, position, range.end - position)
+      if (span > 0) {
+        position += span
+        continue
+      }
+      val length = minOf(-span, CHUNK)
+      if (length <= 0) return false
+      // Do not wait for a hole reserved by the foreground loader.
+      val reservation = boundedCache.startReadWriteNonBlocking(range.track.key, position, length)
+      if (reservation == null) {
+        position += length
+        continue
+      }
+      if (reservation.isCached) continue
+      boundedCache.releaseHoleSpan(reservation)
+
+      val source = factory.createDataSource()
+      try {
+        source.open(DataSpec.Builder().setUri(range.track.uri).setPosition(position)
+            .setLength(length).build())
+        var left = length
+        while (left > 0) {
+          val read = source.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+          if (read == C.RESULT_END_OF_INPUT) break
+          if (read == 0) break
+          left -= read
+        }
+      } finally {
+        source.close()
+      }
+      return true
+    }
+    return false
+  }
+}
