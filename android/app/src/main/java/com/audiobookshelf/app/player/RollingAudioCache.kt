@@ -113,7 +113,7 @@ internal class RollingAudioCache(
 
   // SimpleCache invokes the callbacks under its own monitor. Selection uses
   // that same monitor so an old writer cannot repopulate a discarded book.
-  private class BookCacheEvictor(private val maxBytes: Long) : CacheEvictor {
+  internal class BookCacheEvictor(private val maxBytes: Long) : CacheEvictor {
     private var allowed: Set<String>? = null // null during index restoration
     private var window: Map<String, List<LongRange>> = emptyMap()
 
@@ -373,51 +373,10 @@ internal class RollingAudioCache(
       }
 
       val position = player.currentPosition
-      val ranges = mutableListOf<Range>()
-      var remaining = AHEAD_MS
-      // If the complete title fits with headroom, do not artificially stop
-      // at the usual forward partition. The time target still applies.
-      var byteBudget = if (smallBook) cacheLimitBytes * 7 / 8 else cacheLimitBytes * 3 / 4
-      for (i in index until tracks.size) {
-        val duration = tracks[i].duration
-        val from = if (i == index) position.coerceIn(0, duration.coerceAtLeast(0)) else 0L
-        if (duration <= from) continue
-        val end = minOf(duration, from + remaining)
-        val planned = range(i, from, end) ?: break
-        planned.let {
-          val capped = it.copy(end = minOf(it.end, it.start + byteBudget))
-          if (capped.end > capped.start) {
-            ranges.add(capped)
-            byteBudget -= capped.end - capped.start
-          }
-        }
-        remaining -= (end - from).coerceAtLeast(0)
-        if (remaining <= 0 || byteBudget <= 0) break
-      }
-      // Forward audio has priority. Include preceding files in the rewind
-      // window when their ranges are known, without inventing a seek map.
-      var rewindTime = BEHIND_MS
-      var rewindBytes = cacheLimitBytes / 8
-      for (i in index downTo 0) {
-        val end = if (i == index) position.coerceIn(0, tracks[i].duration.coerceAtLeast(0)) else tracks[i].duration
-        if (end <= 0) continue
-        val start = (end - rewindTime).coerceAtLeast(0)
-        range(i, start, end)?.let {
-          val capped = it.copy(start = maxOf(it.start, it.end - rewindBytes))
-          if (capped.end > capped.start) {
-            ranges.add(capped)
-            rewindBytes -= capped.end - capped.start
-          }
-        }
-        rewindTime -= end - start
-        if (rewindTime <= 0 || rewindBytes <= 0) break
-      }
-
       val result = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         try {
-          // Keep useful bytes ahead and behind in preference to stale seeks.
-          // Already cached headers and distant spans remain until space is needed.
+          val ranges = planRanges(index, position)
           synchronized(disk) {
             val evictor = requireNotNull(sharedEvictor)
             if (tracks.all { evictor.accepts(it.key) }) {
@@ -430,8 +389,52 @@ internal class RollingAudioCache(
           false // The player owns error reporting; prefetch is best effort.
         }
       }
-      delay(if (result) 100 else 3000)
+      delay(if (result) 100 else 5000)
     }
+  }
+
+  private fun planRanges(index: Int, position: Long): List<Range> {
+    val ranges = mutableListOf<Range>()
+    var remaining = AHEAD_MS
+    // If the complete title fits with headroom, do not artificially stop
+    // at the usual forward partition. The time target still applies.
+    var byteBudget = if (smallBook) cacheLimitBytes * 7 / 8 else cacheLimitBytes * 3 / 4
+    for (i in index until tracks.size) {
+      val duration = tracks[i].duration
+      val from = if (i == index) position.coerceIn(0, duration.coerceAtLeast(0)) else 0L
+      if (duration <= from) continue
+      val end = minOf(duration, from + remaining)
+      val planned = range(i, from, end) ?: break
+      planned.let {
+        val capped = it.copy(end = minOf(it.end, it.start + byteBudget))
+        if (capped.end > capped.start) {
+          ranges.add(capped)
+          byteBudget -= capped.end - capped.start
+        }
+      }
+      remaining -= (end - from).coerceAtLeast(0)
+      if (remaining <= 0 || byteBudget <= 0) break
+    }
+    // Forward audio has priority. Include preceding files in the rewind
+    // window when their ranges are known, without inventing a seek map.
+    var rewindTime = BEHIND_MS
+    var rewindBytes = cacheLimitBytes / 8
+    for (i in index downTo 0) {
+      val end = if (i == index) position.coerceIn(0, tracks[i].duration.coerceAtLeast(0)) else tracks[i].duration
+      if (end <= 0) continue
+      val start = (end - rewindTime).coerceAtLeast(0)
+      range(i, start, end)?.let {
+        val capped = it.copy(start = maxOf(it.start, it.end - rewindBytes))
+        if (capped.end > capped.start) {
+          ranges.add(capped)
+          rewindBytes -= capped.end - capped.start
+        }
+      }
+      rewindTime -= end - start
+      if (rewindTime <= 0 || rewindBytes <= 0) break
+    }
+
+    return ranges
   }
 
   private suspend fun fillOne(range: Range, buffer: ByteArray): Boolean {
@@ -451,10 +454,14 @@ internal class RollingAudioCache(
       // merely to throw it away.
       val hole = boundedCache.startReadWriteNonBlocking(range.track.key, position, length)
       if (hole == null) {
+        if (!synchronized(disk) { requireNotNull(sharedEvictor).accepts(range.track.key) }) return false
         position += length
         continue
       }
-      if (hole.isCached) continue
+      if (hole.isCached) {
+        position = minOf(range.end, hole.position + hole.length)
+        continue
+      }
       try {
         val count = if (hole.isOpenEnded) length else minOf(length, hole.length)
         if (count <= 0) return false
