@@ -52,42 +52,40 @@ internal class RollingAudioCache(
     private const val MIN_FREE_BYTES = 64L * 1024 * 1024
     private const val AHEAD_MS = 120 * 60 * 1000L
     private const val BEHIND_MS = 10 * 60 * 1000L
-    private var cacheLimitBytes = 256L * 1024 * 1024
-    private var sharedCache: SimpleCache? = null
-    private var sharedEvictor: BookCacheEvictor? = null
+    private var sharedStore: CacheStore? = null
 
     // Empty allowlist means the latest playback is not a direct stream.
     // Do not initialize a disk cache for devices that have never streamed.
     fun clearForUncachedPlayback(context: Context) {
-      if (sharedCache == null && !File(context.cacheDir, "streaming-audio").exists()) return
-      val cache = getCache(context)
-      synchronized(cache) { requireNotNull(sharedEvictor).select(cache, emptySet()) }
+      if (sharedStore == null && !File(context.cacheDir, "streaming-audio").exists()) return
+      val store = getStore(context)
+      synchronized(store.disk) { store.evictor.select(store.disk, emptySet(), null) }
     }
 
     // One SimpleCache per process. In-flight reads can finish when a service is
     // replaced, without racing a second instance opening the same directory.
     @Synchronized
-    private fun getCache(context: Context): SimpleCache =
-        sharedCache ?: run {
+    private fun getStore(context: Context): CacheStore =
+        sharedStore ?: run {
           val selected = DeviceManager.deviceData.deviceSettings?.streamingCacheMiB ?: 256
-          cacheLimitBytes = selected.coerceIn(50, 512).toLong() * 1024 * 1024
-          val evictor = BookCacheEvictor(cacheLimitBytes)
-          SimpleCache(
+          val limit = selected.coerceIn(50, 512).toLong() * 1024 * 1024
+          val evictor = BookCacheEvictor(limit)
+          val disk = SimpleCache(
               File(context.cacheDir, "streaming-audio"),
               evictor,
               StandaloneDatabaseProvider(context.applicationContext)
-          ).also {
-            try {
-              it.checkInitialization()
-            } catch (e: IOException) {
-              it.release()
-              throw e
-            }
-            sharedEvictor = evictor
-            sharedCache = it
+          )
+          try {
+            disk.checkInitialization()
+          } catch (e: IOException) {
+            disk.release()
+            throw e
           }
+          CacheStore(disk, evictor, limit).also { sharedStore = it }
         }
   }
+
+  private class CacheStore(val disk: SimpleCache, val evictor: BookCacheEvictor, val limit: Long)
 
   // A failed HTTP read is not evidence that the audio format needs transcoding.
   // Let ExoPlayer retain its position and retry the same source instead.
@@ -129,10 +127,13 @@ internal class RollingAudioCache(
   private class BookCacheEvictor(private val maxBytes: Long) : CacheEvictor {
     private var allowed: Set<String>? = null // null during index restoration
     private var window: Map<String, List<LongRange>> = emptyMap()
+    private var owner: Any? = null
 
     fun accepts(key: String): Boolean = allowed?.contains(key) ?: true
+    fun isOwner(token: Any): Boolean = owner === token
 
-    fun select(cache: Cache, keys: Set<String>) {
+    fun select(cache: Cache, keys: Set<String>, token: Any?) {
+      owner = token
       allowed = keys.toSet()
       window = emptyMap()
       for (key in cache.keys) {
@@ -176,7 +177,10 @@ internal class RollingAudioCache(
     }
   }
 
-  private val disk = getCache(context)
+  private val store = getStore(context)
+  private val disk = store.disk
+  private val evictor = store.evictor
+  private val owner = Any()
   private val cacheDirectory = context.cacheDir
   @Volatile private var prefetchDisabled = false
   @Volatile private var rangeUnsupported = false
@@ -223,11 +227,11 @@ internal class RollingAudioCache(
   }
   private val seekMaps = ConcurrentHashMap<Int, SeekMap>()
   private val smallBook = tracks.all { it.size > 0 } &&
-      tracks.sumOf { it.size } <= cacheLimitBytes * 7 / 8
+      tracks.sumOf { it.size } <= store.limit * 7 / 8
 
   init {
     synchronized(disk) {
-      requireNotNull(sharedEvictor).select(disk, tracks.filter { it.size > 0 }.map { it.key }.toSet())
+      evictor.select(disk, tracks.filter { it.size > 0 }.map { it.key }.toSet(), owner)
     }
     // Direct-play tracks are the original files. Supply their known length so
     // limiting hole reservations does not hide the resource length from Exo.
@@ -254,11 +258,21 @@ internal class RollingAudioCache(
       }
       return if (length == C.LENGTH_UNSET.toLong()) CHUNK else minOf(length, CHUNK)
     }
+    // URLs are session-specific, even when the underlying file is unchanged.
+    // Do not persist redirect addresses or allow a retired loader to change metadata.
+    override fun applyContentMetadataMutations(key: String, mutations: ContentMetadataMutations) {
+      synchronized(disk) {
+        if (evictor.isOwner(owner) && evictor.accepts(key)) {
+          disk.applyContentMetadataMutations(key, ContentMetadataMutations.setRedirectedUri(mutations, null))
+        }
+      }
+    }
+
     override fun startReadWriteNonBlocking(key: String, position: Long, length: Long): CacheSpan? =
         synchronized(disk) {
           // Preserve cache reads even when storage is tight. Declining a new
           // write reservation lets CacheDataSource stream normally instead.
-          if (requireNotNull(sharedEvictor).accepts(key) &&
+          if (evictor.isOwner(owner) && evictor.accepts(key) &&
               (disk.isCached(key, position, 1) ||
                   (!rangeUnsupported && cacheDirectory.usableSpace >= MIN_FREE_BYTES)))
             disk.startReadWriteNonBlocking(key, position, bounded(key, length))
@@ -420,11 +434,9 @@ internal class RollingAudioCache(
           if (cacheDirectory.usableSpace < MIN_FREE_BYTES) return@withContext false
           val ranges = planRanges(index, position)
           synchronized(disk) {
-            val evictor = requireNotNull(sharedEvictor)
-            if (tracks.filter { it.size > 0 }.all { evictor.accepts(it.key) }) {
-              evictor.setWindow(ranges.groupBy { it.track.key }
-                  .mapValues { (_, entries) -> entries.map { it.start until it.end } })
-            }
+            if (!evictor.isOwner(owner)) return@withContext false
+            evictor.setWindow(ranges.groupBy { it.track.key }
+                .mapValues { (_, entries) -> entries.map { it.start until it.end } })
           }
           ranges.any { fillOne(it, buffer) }
         } catch (e: HttpDataSource.InvalidResponseCodeException) {
@@ -447,7 +459,7 @@ internal class RollingAudioCache(
     var remaining = AHEAD_MS
     // If the complete title fits with headroom, do not artificially stop
     // at the usual forward partition. The time target still applies.
-    var byteBudget = if (smallBook) cacheLimitBytes * 7 / 8 else cacheLimitBytes * 3 / 4
+    var byteBudget = if (smallBook) store.limit * 7 / 8 else store.limit * 3 / 4
     for (i in index until tracks.size) {
       val duration = tracks[i].duration
       val from = if (i == index) position.coerceIn(0, duration.coerceAtLeast(0)) else 0L
@@ -465,7 +477,7 @@ internal class RollingAudioCache(
     // Forward audio has priority. Include preceding files in the rewind
     // window when their ranges are known, without inventing a seek map.
     var rewindTime = BEHIND_MS
-    var rewindBytes = cacheLimitBytes / 8
+    var rewindBytes = store.limit / 8
     for (i in index downTo 0) {
       val end = if (i == index) position.coerceIn(0, tracks[i].duration.coerceAtLeast(0)) else tracks[i].duration
       if (end <= 0) continue
@@ -502,7 +514,7 @@ internal class RollingAudioCache(
       // merely to throw it away.
       val hole = boundedCache.startReadWriteNonBlocking(range.track.key, position, length)
       if (hole == null) {
-        if (!synchronized(disk) { requireNotNull(sharedEvictor).accepts(range.track.key) }) return false
+        if (!synchronized(disk) { evictor.isOwner(owner) && evictor.accepts(range.track.key) }) return false
         position += length
         continue
       }
@@ -529,7 +541,7 @@ internal class RollingAudioCache(
     try {
       currentCoroutineContext().ensureActive()
       if (prefetchDisabled || rangeUnsupported || !canPrefetch()) return false
-      if (!synchronized(disk) { requireNotNull(sharedEvictor).accepts(track.key) }) return false
+      if (!synchronized(disk) { evictor.isOwner(owner) && evictor.accepts(track.key) }) return false
       source.open(spec)
       if (source is HttpDataSource && source.responseCode == 200 &&
           (position > 0 || length < track.size)) {
@@ -543,6 +555,7 @@ internal class RollingAudioCache(
         var left = length
         while (left > 0) {
           currentCoroutineContext().ensureActive()
+          if (!canPrefetch() || !synchronized(disk) { evictor.isOwner(owner) }) break
           val read = source.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
           if (read <= 0) break
           sink.write(buffer, 0, read)
