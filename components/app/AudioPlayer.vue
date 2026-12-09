@@ -207,7 +207,7 @@ export default {
     cacheStatusLabel() {
       if (this.$platform !== 'android' || !this.isDirectPlayMethod || this.isCasting || !this.cacheStatus) return ''
       const offline = !this.cacheStatus.networkAvailable || !this.$store.state.networkConnected
-      const seconds = this.cacheStatus.cachedAheadSeconds
+      const seconds = this.cacheStatus.cachedAheadSeconds == null ? null : this.cacheStatus.cachedAheadSeconds / this.currentPlaybackRate
       let label
       if (seconds == null) label = offline ? this.$strings.LabelStreamingCacheDurationUnknown : this.$strings.LabelStreamingCacheFilling
       else if (seconds < 60) label = offline ? this.$strings.LabelStreamingCacheUnderMinute : this.$strings.LabelStreamingCacheFilling
