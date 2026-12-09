@@ -57,17 +57,35 @@ internal class RollingAudioCache(
   }
 
   private val disk = getCache(context)
-  private val scope = "${session.serverConnectionConfigId}:${session.userId}:${session.id}"
+  private val scope = listOf(session.serverConnectionConfigId, session.serverAddress, session.userId)
+  private val sessionId = session.id
   private data class Track(val uri: Uri, val key: String, val size: Long, val duration: Long)
-  private fun key(uri: Uri): String =
+  private fun key(parts: List<Any?>): String =
       MessageDigest.getInstance("SHA-256")
-          .digest("$scope:$uri".toByteArray(Charsets.UTF_8))
+          .digest(parts.joinToString("") { value ->
+            val text = value?.toString()
+            if (text == null) "-1:" else "${text.length}:$text"
+          }.toByteArray(Charsets.UTF_8))
           .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+  private fun sessionKey(uri: Uri): String = key(scope + listOf("session", sessionId, uri))
 
   private val tracks = mediaItems.mapIndexed { index, item ->
     val uri = requireNotNull(item.localConfiguration).uri
     val track = session.audioTracks[index]
-    Track(uri, key(uri), track.metadata?.size ?: C.LENGTH_UNSET.toLong(), track.durationMs)
+    val metadata = track.metadata
+    val size = metadata?.size ?: C.LENGTH_UNSET.toLong()
+    // Server playback URLs may change on every play request. Use the original
+    // file identity only when the server also supplies revision metadata.
+    val cacheKey = if (scope.all { !it.isNullOrBlank() } &&
+        !session.libraryItemId.isNullOrBlank() && !track.contentUrl.isBlank() &&
+        metadata?.mtimeMs != null && metadata.mtimeMs!! > 0 && size > 0) {
+      key(scope + listOf("file-v1", session.libraryItemId, session.episodeId,
+          track.contentUrl, metadata.relPath, size, metadata.mtimeMs, metadata.ctimeMs))
+    } else {
+      sessionKey(uri)
+    }
+    Track(uri, cacheKey, size, track.durationMs)
   }
   private val keys = tracks.associate { it.uri to it.key }
   private val seekMaps = ConcurrentHashMap<Int, SeekMap>()
@@ -76,6 +94,11 @@ internal class RollingAudioCache(
     // Direct-play tracks are the original files. Supply their known length so
     // limiting hole reservations does not hide the resource length from Exo.
     for (track in tracks) {
+      // Never reuse a redirect recorded for an expired session URL.
+      if (ContentMetadata.getRedirectedUri(disk.getContentMetadata(track.key)) != null) {
+        disk.applyContentMetadataMutations(track.key,
+            ContentMetadataMutations.setRedirectedUri(ContentMetadataMutations(), null))
+      }
       if (track.size > 0 &&
           ContentMetadata.getContentLength(disk.getContentMetadata(track.key)) == C.LENGTH_UNSET.toLong()) {
         disk.applyContentMetadataMutations(track.key,
@@ -103,7 +126,7 @@ internal class RollingAudioCache(
       .setCache(boundedCache)
       .setUpstreamDataSourceFactory(upstream)
       .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-      .setCacheKeyFactory { spec -> keys[spec.uri] ?: key(spec.uri) }
+      .setCacheKeyFactory { spec -> keys[spec.uri] ?: sessionKey(spec.uri) }
 
   fun mediaSource(index: Int, extractors: ExtractorsFactory, retry: LoadErrorHandlingPolicy): ProgressiveMediaSource {
     // Wrap the adapter rather than the individual extractors, preserving Exo's
@@ -171,7 +194,8 @@ internal class RollingAudioCache(
         val from = if (i == index) position else 0L
         val duration = tracks[i].duration
         val end = minOf(duration, from + remaining)
-        range(i, from, end)?.let {
+        val planned = range(i, from, end) ?: break
+        planned.let {
           val capped = it.copy(end = minOf(it.end, it.start + byteBudget))
           if (capped.end > capped.start) {
             ranges.add(capped)
@@ -181,12 +205,23 @@ internal class RollingAudioCache(
         remaining -= (end - from).coerceAtLeast(0)
         if (remaining <= 0 || byteBudget <= 0) break
       }
-      // Forward audio has priority. Fill a recent rewind gap only afterwards.
-      range(index, (position - BEHIND_MS).coerceAtLeast(0), position)
-          ?.let {
-            val capped = it.copy(start = maxOf(it.start, it.end - REWIND_BUDGET))
-            if (capped.end > capped.start) ranges.add(capped)
+      // Forward audio has priority. Include preceding files in the rewind
+      // window when their ranges are known, without inventing a seek map.
+      var rewindTime = BEHIND_MS
+      var rewindBytes = REWIND_BUDGET
+      for (i in index downTo 0) {
+        val end = if (i == index) position else tracks[i].duration
+        val start = (end - rewindTime).coerceAtLeast(0)
+        range(i, start, end)?.let {
+          val capped = it.copy(start = maxOf(it.start, it.end - rewindBytes))
+          if (capped.end > capped.start) {
+            ranges.add(capped)
+            rewindBytes -= capped.end - capped.start
           }
+        }
+        rewindTime -= end - start
+        if (rewindTime <= 0 || rewindBytes <= 0) break
+      }
 
       val result = withContext(Dispatchers.IO) {
         try {
