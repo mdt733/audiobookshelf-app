@@ -225,6 +225,7 @@ internal class RollingAudioCache(
     }
     Track(uri, cacheKey, size, track.durationMs)
   }
+  private val tracksByKey = tracks.associateBy { it.key }
   private val seekMaps = ConcurrentHashMap<Int, SeekMap>()
   private val smallBook = tracks.all { it.size > 0 } &&
       tracks.sumOf { it.size } <= store.limit * 7 / 8
@@ -233,18 +234,13 @@ internal class RollingAudioCache(
     synchronized(disk) {
       evictor.select(disk, tracks.filter { it.size > 0 }.map { it.key }.toSet(), owner)
     }
-    // Direct-play tracks are the original files. Supply their known length so
-    // limiting hole reservations does not hide the resource length from Exo.
+    // Remove redirects left by earlier app versions; new redirects are
+    // deliberately not persisted across playback sessions.
     for (track in tracks) {
       // Never reuse a redirect recorded for an expired session URL.
       if (ContentMetadata.getRedirectedUri(disk.getContentMetadata(track.key)) != null) {
         disk.applyContentMetadataMutations(track.key,
             ContentMetadataMutations.setRedirectedUri(ContentMetadataMutations(), null))
-      }
-      if (track.size > 0 &&
-          ContentMetadata.getContentLength(disk.getContentMetadata(track.key)) == C.LENGTH_UNSET.toLong()) {
-        disk.applyContentMetadataMutations(track.key,
-            ContentMetadataMutations.setContentLength(ContentMetadataMutations(), track.size))
       }
     }
   }
@@ -252,11 +248,15 @@ internal class RollingAudioCache(
   // Exo normally reserves an entire uncached tail. Limit reservations when the
   // file length is known so playback and prefetch can cache disjoint ranges.
   private val boundedCache = object : Cache by disk {
-    private fun bounded(key: String, length: Long): Long {
-      if (ContentMetadata.getContentLength(disk.getContentMetadata(key)) == C.LENGTH_UNSET.toLong()) {
-        return length
-      }
-      return if (length == C.LENGTH_UNSET.toLong()) CHUNK else minOf(length, CHUNK)
+    // SimpleCache discards its metadata when the last span is evicted.
+    // The server's known file length remains available for future reads.
+    override fun getContentMetadata(key: String): ContentMetadata {
+      val metadata = disk.getContentMetadata(key)
+      val size = tracksByKey[key]?.size ?: return metadata
+      return if (size > 0 && ContentMetadata.getContentLength(metadata) == C.LENGTH_UNSET.toLong())
+        DefaultContentMetadata.EMPTY.copyWithMutationsApplied(
+            ContentMetadataMutations.setContentLength(ContentMetadataMutations(), size))
+      else metadata
     }
     // URLs are session-specific, even when the underlying file is unchanged.
     // Do not persist redirect addresses or allow a retired loader to change metadata.
@@ -275,7 +275,7 @@ internal class RollingAudioCache(
           if (evictor.isOwner(owner) && evictor.accepts(key) &&
               (disk.isCached(key, position, 1) ||
                   (!rangeUnsupported && cacheDirectory.usableSpace >= MIN_FREE_BYTES)))
-            disk.startReadWriteNonBlocking(key, position, bounded(key, length))
+            disk.startReadWriteNonBlocking(key, position, if (length == C.LENGTH_UNSET.toLong()) CHUNK else minOf(length, CHUNK))
           else null
         }
   }
@@ -289,7 +289,7 @@ internal class RollingAudioCache(
             val length = source.open(dataSpec)
             if (source is HttpDataSource && source.responseCode == 200 &&
                 (dataSpec.position > 0 ||
-                    (dataSpec.length > 0 && tracks.any { it.key == dataSpec.key && dataSpec.length < it.size }))) {
+                    (dataSpec.length > 0 && dataSpec.length < (tracksByKey[dataSpec.key]?.size ?: 0L)))) {
               // Do not split future foreground reads into bounded HTTP requests
               // if this server would repeatedly send the entire file.
               rangeUnsupported = true
@@ -339,7 +339,7 @@ internal class RollingAudioCache(
 
   private fun range(index: Int, start: Long, end: Long, padding: Long = 0): Range? {
     val track = tracks[index]
-    val size = ContentMetadata.getContentLength(disk.getContentMetadata(track.key))
+    val size = ContentMetadata.getContentLength(boundedCache.getContentMetadata(track.key))
     if (size <= 0 || track.duration <= 0 || end <= start) return null
     val map = usableSeekMap(index)
     if (map != null) {
@@ -368,7 +368,7 @@ internal class RollingAudioCache(
     var total = 0L
     for (i in index until tracks.size) {
       val track = tracks[i]
-      val size = ContentMetadata.getContentLength(disk.getContentMetadata(track.key))
+      val size = ContentMetadata.getContentLength(boundedCache.getContentMetadata(track.key))
       if (size <= 0 || track.duration <= 0) return if (i == index) null else total
       val start = if (i == index) player.currentPosition.coerceIn(0, track.duration) else 0L
       if (start >= track.duration) continue
@@ -505,7 +505,7 @@ internal class RollingAudioCache(
         position += span
         continue
       }
-      val size = ContentMetadata.getContentLength(disk.getContentMetadata(range.track.key))
+      val size = ContentMetadata.getContentLength(boundedCache.getContentMetadata(range.track.key))
       if (size <= 0) return false
       val length = minOf(-span, CHUNK, size - position)
       if (length <= 0) return false
