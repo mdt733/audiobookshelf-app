@@ -161,12 +161,12 @@
 
     <div v-if="$platform === 'android'" class="py-3">
       <div class="flex items-center">
-        <p class="pr-4 w-36">Streaming cache limit</p>
+        <p class="pr-4 w-36">{{ $strings.LabelStreamingCacheLimit }}</p>
         <div @click.stop="moreMenuSetting = 'streamingCacheMiB'; showMoreMenuDialog = true">
           <ui-text-input :value="settings.streamingCacheMiB + ' MiB'" readonly append-icon="expand_more" style="max-width: 200px" />
         </div>
       </div>
-      <p class="text-xs text-fg-muted mt-2">Temporary audio only. Fully close and reopen the app to apply the new limit. Downloads are unaffected.</p>
+      <p class="text-xs text-fg-muted mt-2">{{ $strings.LabelStreamingCacheLimitHelp }}</p>
     </div>
 
     <!-- Android Auto settings -->
