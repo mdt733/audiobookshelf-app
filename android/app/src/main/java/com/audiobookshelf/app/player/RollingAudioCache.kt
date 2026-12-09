@@ -56,6 +56,7 @@ internal class RollingAudioCache(
 
     // Empty allowlist means the latest playback is not a direct stream.
     // Do not initialize a disk cache for devices that have never streamed.
+    @Synchronized
     fun clearForUncachedPlayback(context: Context) {
       if (sharedStore == null && !File(context.cacheDir, "streaming-audio").exists()) return
       val store = getStore(context)
@@ -134,7 +135,7 @@ internal class RollingAudioCache(
 
     fun select(cache: Cache, keys: Set<String>, token: Any?) {
       owner = token
-      allowed = keys.toSet()
+      allowed = keys
       window = emptyMap()
       for (key in cache.keys) {
         if (!accepts(key)) cache.removeResource(key)
@@ -163,15 +164,13 @@ internal class RollingAudioCache(
     override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) {}
 
     private fun trim(cache: Cache, incoming: Long) {
-      if (cache.cacheSpace <= (maxBytes - incoming).coerceAtLeast(0)) return
-      // Scan only under storage pressure; a typical cache contains hundreds,
-      // not millions, of spans. No second index to keep in sync.
+      val target = (maxBytes - incoming).coerceAtLeast(0)
+      if (cache.cacheSpace <= target) return
+      // Scan only under storage pressure. Prefer retaining the listening window.
       val spans = cache.keys.flatMap { cache.getCachedSpans(it) }
-          .sortedWith(compareBy<CacheSpan> { accepts(it.key) }
-              .thenBy { inWindow(it) }.thenBy { it.lastTouchTimestamp }
-              .thenBy { it.key }.thenBy { it.position })
+          .sortedWith(compareBy<CacheSpan> { inWindow(it) }.thenBy { it.lastTouchTimestamp })
       for (span in spans) {
-        if (cache.cacheSpace <= (maxBytes - incoming).coerceAtLeast(0)) break
+        if (cache.cacheSpace <= target) break
         cache.removeSpan(span)
       }
     }
@@ -234,14 +233,11 @@ internal class RollingAudioCache(
     synchronized(disk) {
       evictor.select(disk, tracks.filter { it.size > 0 }.map { it.key }.toSet(), owner)
     }
-    // Remove redirects left by earlier app versions; new redirects are
-    // deliberately not persisted across playback sessions.
+    // Clear redirects created by previous versions of this cache.
     for (track in tracks) {
-      // Never reuse a redirect recorded for an expired session URL.
-      if (ContentMetadata.getRedirectedUri(disk.getContentMetadata(track.key)) != null) {
+      if (ContentMetadata.getRedirectedUri(disk.getContentMetadata(track.key)) != null)
         disk.applyContentMetadataMutations(track.key,
             ContentMetadataMutations.setRedirectedUri(ContentMetadataMutations(), null))
-      }
     }
   }
 
@@ -280,24 +276,25 @@ internal class RollingAudioCache(
         }
   }
 
+  // Both foreground playback and prefetch use the same range capability check.
+  private fun networkSource(): DataSource {
+    val source = upstream.createDataSource()
+    return object : DataSource by source {
+      override fun open(dataSpec: DataSpec): Long {
+        val length = source.open(dataSpec)
+        val size = tracksByKey[dataSpec.key]?.size ?: 0L
+        if (source is HttpDataSource && source.responseCode == 200 &&
+            (dataSpec.position > 0 || dataSpec.length in 1L until size)) {
+          rangeUnsupported = true
+        }
+        return length
+      }
+    }
+  }
+
   private val factory = CacheDataSource.Factory()
       .setCache(boundedCache)
-      .setUpstreamDataSourceFactory {
-        val source = upstream.createDataSource()
-        object : DataSource by source {
-          override fun open(dataSpec: DataSpec): Long {
-            val length = source.open(dataSpec)
-            if (source is HttpDataSource && source.responseCode == 200 &&
-                (dataSpec.position > 0 ||
-                    (dataSpec.length > 0 && dataSpec.length < (tracksByKey[dataSpec.key]?.size ?: 0L)))) {
-              // Do not split future foreground reads into bounded HTTP requests
-              // if this server would repeatedly send the entire file.
-              rangeUnsupported = true
-            }
-            return length
-          }
-        }
-      }
+      .setUpstreamDataSourceFactory { networkSource() }
       .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
   fun mediaSource(index: Int, extractors: ExtractorsFactory, retry: LoadErrorHandlingPolicy): ProgressiveMediaSource {
@@ -413,11 +410,7 @@ internal class RollingAudioCache(
         delay(3000)
         continue
       }
-      if (player.playbackState == Player.STATE_ENDED) {
-        // Preserve the final book's cache for replay, but never fetch past EOF.
-        delay(10000)
-        continue
-      }
+      if (player.playbackState == Player.STATE_ENDED) return
       val index = player.currentMediaItemIndex
       if (player.playbackState != Player.STATE_READY || !player.playWhenReady ||
           index !in tracks.indices ||
@@ -505,9 +498,8 @@ internal class RollingAudioCache(
         position += span
         continue
       }
-      val size = ContentMetadata.getContentLength(boundedCache.getContentMetadata(range.track.key))
-      if (size <= 0) return false
-      val length = minOf(-span, CHUNK, size - position)
+      // The planner has already clamped the range to the file length.
+      val length = minOf(-span, CHUNK, range.end - position)
       if (length <= 0) return false
       // Acquire the actual write reservation once and keep it through commit.
       // Unlike a CacheDataSource bypass, this never downloads a locked range
@@ -536,20 +528,14 @@ internal class RollingAudioCache(
   private suspend fun downloadRange(track: Track, position: Long, length: Long, buffer: ByteArray): Boolean {
     val spec = DataSpec.Builder().setUri(track.uri).setKey(track.key)
         .setPosition(position).setLength(length).build()
-    val source = upstream.createDataSource()
+    val source = networkSource()
     val sink = CacheDataSink(disk, C.LENGTH_UNSET.toLong())
     try {
       currentCoroutineContext().ensureActive()
       if (prefetchDisabled || rangeUnsupported || !canPrefetch()) return false
       if (!synchronized(disk) { evictor.isOwner(owner) && evictor.accepts(track.key) }) return false
       source.open(spec)
-      if (source is HttpDataSource && source.responseCode == 200 &&
-          (position > 0 || length < track.size)) {
-        // A server that ignores Range may make Exo discard the prefix on
-        // every request. Stop speculative transfers for this session.
-        rangeUnsupported = true
-        return false
-      }
+      if (rangeUnsupported) return false
       try {
         sink.open(spec)
         var left = length
