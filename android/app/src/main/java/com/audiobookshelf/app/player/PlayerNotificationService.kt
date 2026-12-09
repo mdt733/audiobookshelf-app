@@ -42,6 +42,7 @@ import com.audiobookshelf.app.plugins.AbsLogger
 import com.audiobookshelf.app.server.ApiHandler
 import com.google.android.exoplayer2.*
 import com.google.android.exoplayer2.audio.AudioAttributes
+import com.google.android.exoplayer2.database.StandaloneDatabaseProvider
 import com.google.android.exoplayer2.ext.mediasession.MediaSessionConnector
 import com.google.android.exoplayer2.ext.mediasession.MediaSessionConnector.CustomActionProvider
 import com.google.android.exoplayer2.ext.mediasession.TimelineQueueNavigator
@@ -52,6 +53,11 @@ import com.google.android.exoplayer2.source.ProgressiveMediaSource
 import com.google.android.exoplayer2.source.hls.HlsMediaSource
 import com.google.android.exoplayer2.ui.PlayerNotificationManager
 import com.google.android.exoplayer2.upstream.*
+import com.google.android.exoplayer2.upstream.cache.CacheDataSource
+import com.google.android.exoplayer2.upstream.cache.LeastRecentlyUsedCacheEvictor
+import com.google.android.exoplayer2.upstream.cache.SimpleCache
+import java.io.File
+import java.security.MessageDigest
 import java.util.*
 import kotlin.concurrent.schedule
 import kotlinx.coroutines.CoroutineScope
@@ -76,6 +82,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   private val tag = "PlayerNotificationServ"
+  private var streamingCache: SimpleCache? = null
 
   interface ClientEventEmitter {
     fun onPlaybackSession(playbackSession: PlaybackSession)
@@ -203,6 +210,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     playerNotificationManager.setPlayer(null)
     mPlayer.release()
+    streamingCache?.release()
+    streamingCache = null
     castPlayer?.release()
     mediaSession.release()
     mediaProgressSyncer.reset()
@@ -385,6 +394,37 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     currentPlayer = mPlayer
   }
 
+  // Keep streamed bytes separate from user-managed downloads. A disk budget is a
+  // safety limit, not a guarantee of a particular amount of playable audio.
+  private fun directPlayDataSource(
+          upstream: DataSource.Factory,
+          session: PlaybackSession
+  ): DataSource.Factory {
+    val cache = streamingCache ?: try {
+      SimpleCache(
+              File(cacheDir, "streaming-audio"),
+              LeastRecentlyUsedCacheEvictor(256L * 1024 * 1024),
+              StandaloneDatabaseProvider(applicationContext)
+      ).also { streamingCache = it }
+    } catch (e: Exception) {
+      Log.w(tag, "Streaming cache unavailable; using network playback", e)
+      return upstream
+    }
+
+    // Session-scoped keys deliberately avoid sharing cached bytes between
+    // accounts or playback sessions. Do not store authentication URLs as keys.
+    val scope = "${session.serverConnectionConfigId}:${session.userId}:${session.id}"
+    return CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(upstream)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            .setCacheKeyFactory { spec ->
+              MessageDigest.getInstance("SHA-256")
+                      .digest("$scope:${spec.key ?: spec.uri}".toByteArray(Charsets.UTF_8))
+                      .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            }
+  }
+
   private fun initializeMPlayer() {
     val customLoadControl: LoadControl =
             DefaultLoadControl.Builder()
@@ -494,6 +534,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     if (mPlayer == currentPlayer) {
       val mediaSource: MediaSource
+      var directPlayFactory: ProgressiveMediaSource.Factory? = null
 
       if (playbackSession.isLocal) {
         AbsLogger.info("PlayerNotificationService", "preparePlayer: Playing local item ${currentPlaybackSession?.mediaItemId}.")
@@ -525,9 +566,11 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
         }
 
         dataSourceFactory.setUserAgent(channelId)
-        mediaSource =
-                ProgressiveMediaSource.Factory(dataSourceFactory, extractorsFactory)
-                        .createMediaSource(mediaItems[0])
+        val factory = ProgressiveMediaSource.Factory(
+                directPlayDataSource(dataSourceFactory, playbackSession), extractorsFactory
+        )
+        directPlayFactory = factory
+        mediaSource = factory.createMediaSource(mediaItems[0])
       } else {
         AbsLogger.info("PlayerNotificationService", "preparePlayer: Playing HLS stream of item ${currentPlaybackSession?.mediaItemId}.")
         val dataSourceFactory = DefaultHttpDataSource.Factory()
@@ -541,7 +584,12 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
       // Add remaining media items if multi-track
       if (mediaItems.size > 1) {
-        currentPlayer.addMediaItems(mediaItems.subList(1, mediaItems.size))
+        val remainingItems = mediaItems.subList(1, mediaItems.size)
+        if (directPlayFactory != null) {
+          mPlayer.addMediaSources(remainingItems.map { directPlayFactory.createMediaSource(it) })
+        } else {
+          currentPlayer.addMediaItems(remainingItems)
+        }
         Log.d(tag, "currentPlayer total media items ${currentPlayer.mediaItemCount}")
 
         val currentTrackIndex = playbackSession.getCurrentTrackIndex()
