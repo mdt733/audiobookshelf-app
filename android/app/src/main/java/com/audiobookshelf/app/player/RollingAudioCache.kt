@@ -11,6 +11,7 @@ import com.google.android.exoplayer2.C
 import com.google.android.exoplayer2.ExoPlayer
 import com.google.android.exoplayer2.MediaItem
 import com.google.android.exoplayer2.Player
+import com.google.android.exoplayer2.PlaybackException
 import com.google.android.exoplayer2.database.StandaloneDatabaseProvider
 import com.google.android.exoplayer2.extractor.ExtractorOutput
 import com.google.android.exoplayer2.extractor.ExtractorsFactory
@@ -21,11 +22,15 @@ import com.google.android.exoplayer2.source.ProgressiveMediaSource
 import com.google.android.exoplayer2.upstream.DataReader
 import com.google.android.exoplayer2.upstream.DataSource
 import com.google.android.exoplayer2.upstream.DataSpec
+import com.google.android.exoplayer2.upstream.DefaultLoadErrorHandlingPolicy
+import com.google.android.exoplayer2.upstream.HttpDataSource
 import com.google.android.exoplayer2.upstream.LoadErrorHandlingPolicy
 import com.google.android.exoplayer2.upstream.cache.*
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -74,6 +79,36 @@ internal class RollingAudioCache(
             sharedCache = it
           }
         }
+  }
+
+  // A failed HTTP read is not evidence that the audio format needs transcoding.
+  // Let ExoPlayer retain its position and retry the same source instead.
+  class RetryPolicy : DefaultLoadErrorHandlingPolicy(Int.MAX_VALUE) {
+    override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+      val error = info.exception
+      val causes = generateSequence<Throwable>(error) { it.cause }.take(16).toList()
+      val http = causes.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+      val certificateFailure = causes.any {
+        it is SSLHandshakeException || it is SSLPeerUnverifiedException
+      }
+      val transient = !certificateFailure && if (http != null) {
+        http.responseCode == 408 || http.responseCode == 429 ||
+                http.responseCode in 500..599
+      } else {
+        causes.filterIsInstance<HttpDataSource.HttpDataSourceException>().any {
+          it.reason == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                  it.reason == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+        }
+      }
+      if (transient) {
+        // Back off while disconnected; a successful load resets ExoPlayer's count.
+        return minOf(30_000L, 1_000L shl (info.errorCount - 1).coerceIn(0, 5))
+      }
+      // Keep the original finite retry budget for format, permission and other
+      // permanent errors, despite the extended loader retry allowance above.
+      return if (info.errorCount > DEFAULT_MIN_LOADABLE_RETRY_COUNT) C.TIME_UNSET
+      else super.getRetryDelayMsFor(info)
+    }
   }
 
   // SimpleCache invokes the callbacks under its own monitor. Selection uses
@@ -379,6 +414,7 @@ internal class RollingAudioCache(
       }
 
       val result = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
         try {
           // Keep useful bytes ahead and behind in preference to stale seeks.
           // Already cached headers and distant spans remain until space is needed.
