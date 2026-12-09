@@ -480,12 +480,18 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       playbackSession.currentTime = 0.0
     }
 
+    val mediaItems = playbackSession.getMediaItems(ctx)
+    if (mediaItems.isEmpty()) {
+      Log.e(tag, "Invalid playback session no media items to play")
+      return
+    }
+
     isClosed = false
+    val hadRollingCache = activeRollingCache != null
     prefetchJob?.cancel()
     prefetchJob = null
     activeRollingCache = null
 
-    val mediaItems = playbackSession.getMediaItems(ctx)
     val playbackRateToUse = playbackRate ?: initialPlaybackRate ?: 1f
     initialPlaybackRate = playbackRate
 
@@ -507,6 +513,14 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       playerNotificationManager.setPlayer(castPlayer)
     }
 
+    // Stop the previous cache-backed loader before selecting new disk keys.
+    // Its asynchronous final writes are also rejected by the cache evictor.
+    if (hadRollingCache) mPlayer.stop()
+
+    if (currentPlayer != mPlayer || !playbackSession.isDirectPlay) {
+      clearStreamingCacheForUncachedPlayback()
+    }
+
     currentPlaybackSession = playbackSession
     DeviceManager.setLastPlaybackSession(
             playbackSession
@@ -525,12 +539,6 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     // Update widget
     DeviceManager.widgetUpdater?.onPlayerChanged(this)
-
-    if (mediaItems.isEmpty()) {
-      Log.e(tag, "Invalid playback session no media items to play")
-      currentPlaybackSession = null
-      return
-    }
 
     if (mPlayer == currentPlayer) {
       val mediaSource: MediaSource
@@ -572,6 +580,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
           RollingAudioCache(ctx, playbackSession, mediaItems, dataSourceFactory)
         } catch (e: Exception) {
           Log.w(tag, "Streaming cache unavailable; using network playback", e)
+          clearStreamingCacheForUncachedPlayback()
           null
         }
         rollingCache = cache
@@ -1148,6 +1157,14 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     DeviceManager.widgetUpdater?.onPlayerClosed()
     stopForeground(Service.STOP_FOREGROUND_REMOVE)
     stopSelf()
+  }
+
+  private fun clearStreamingCacheForUncachedPlayback() {
+    try {
+      RollingAudioCache.clearForUncachedPlayback(ctx)
+    } catch (e: Exception) {
+      Log.w(tag, "Unable to clear previous streaming cache", e)
+    }
   }
 
   fun getStreamingCacheStatus(): StreamingCacheStatus? {
