@@ -24,6 +24,7 @@ import com.google.android.exoplayer2.upstream.DataSource
 import com.google.android.exoplayer2.upstream.DataSpec
 import com.google.android.exoplayer2.upstream.DefaultLoadErrorHandlingPolicy
 import com.google.android.exoplayer2.upstream.HttpDataSource
+import com.google.android.exoplayer2.upstream.FileDataSource
 import com.google.android.exoplayer2.upstream.LoadErrorHandlingPolicy
 import com.google.android.exoplayer2.upstream.cache.*
 import java.io.File
@@ -95,6 +96,11 @@ internal class RollingAudioCache(
       val error = info.exception
       val causes = generateSequence<Throwable>(error) { it.cause }.take(16).toList()
       val http = causes.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+      // CacheDataSource marks itself to bypass the cache on its next open.
+      // Give a failed local read/write a chance to take that normal path.
+      if (info.errorCount <= 2 && causes.any {
+            it is Cache.CacheException || it is FileDataSource.FileDataSourceException
+          }) return 0L
       val certificateFailure = causes.any {
         it is SSLHandshakeException || it is SSLPeerUnverifiedException
       }
@@ -171,8 +177,9 @@ internal class RollingAudioCache(
   }
 
   private val disk = getCache(context)
-  private val cacheDirectory = File(context.cacheDir, "streaming-audio")
+  private val cacheDirectory = context.cacheDir
   @Volatile private var prefetchDisabled = false
+  @Volatile private var rangeUnsupported = false
   private val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
   private fun canPrefetch(): Boolean {
@@ -252,7 +259,8 @@ internal class RollingAudioCache(
           // Preserve cache reads even when storage is tight. Declining a new
           // write reservation lets CacheDataSource stream normally instead.
           if (requireNotNull(sharedEvictor).accepts(key) &&
-              (disk.isCached(key, position, 1) || cacheDirectory.usableSpace >= MIN_FREE_BYTES))
+              (disk.isCached(key, position, 1) ||
+                  (!rangeUnsupported && cacheDirectory.usableSpace >= MIN_FREE_BYTES)))
             disk.startReadWriteNonBlocking(key, position, bounded(key, length))
           else null
         }
@@ -260,7 +268,22 @@ internal class RollingAudioCache(
 
   private val factory = CacheDataSource.Factory()
       .setCache(boundedCache)
-      .setUpstreamDataSourceFactory(upstream)
+      .setUpstreamDataSourceFactory {
+        val source = upstream.createDataSource()
+        object : DataSource by source {
+          override fun open(dataSpec: DataSpec): Long {
+            val length = source.open(dataSpec)
+            if (source is HttpDataSource && source.responseCode == 200 &&
+                (dataSpec.position > 0 ||
+                    (dataSpec.length > 0 && tracks.any { it.key == dataSpec.key && dataSpec.length < it.size }))) {
+              // Do not split future foreground reads into bounded HTTP requests
+              // if this server would repeatedly send the entire file.
+              rangeUnsupported = true
+            }
+            return length
+          }
+        }
+      }
       .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
   fun mediaSource(index: Int, extractors: ExtractorsFactory, retry: LoadErrorHandlingPolicy): ProgressiveMediaSource {
@@ -371,7 +394,7 @@ internal class RollingAudioCache(
   /** Read player state on its application thread; plan and transfer on IO. */
   suspend fun prefetch(player: ExoPlayer) {
     val buffer = ByteArray(64 * 1024)
-    while (currentCoroutineContext().isActive && !prefetchDisabled) {
+    while (currentCoroutineContext().isActive && !prefetchDisabled && !rangeUnsupported) {
       if (!canPrefetch()) {
         delay(3000)
         continue
@@ -505,14 +528,14 @@ internal class RollingAudioCache(
     val sink = CacheDataSink(disk, C.LENGTH_UNSET.toLong())
     try {
       currentCoroutineContext().ensureActive()
-      if (!canPrefetch()) return false
+      if (prefetchDisabled || rangeUnsupported || !canPrefetch()) return false
       if (!synchronized(disk) { requireNotNull(sharedEvictor).accepts(track.key) }) return false
       source.open(spec)
       if (source is HttpDataSource && source.responseCode == 200 &&
           (position > 0 || length < track.size)) {
         // A server that ignores Range may make Exo discard the prefix on
         // every request. Stop speculative transfers for this session.
-        prefetchDisabled = true
+        rangeUnsupported = true
         return false
       }
       try {
