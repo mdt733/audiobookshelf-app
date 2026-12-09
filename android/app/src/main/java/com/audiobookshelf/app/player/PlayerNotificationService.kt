@@ -57,6 +57,8 @@ import com.google.android.exoplayer2.upstream.cache.CacheDataSource
 import com.google.android.exoplayer2.upstream.cache.LeastRecentlyUsedCacheEvictor
 import com.google.android.exoplayer2.upstream.cache.SimpleCache
 import java.io.File
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import java.security.MessageDigest
 import java.util.*
 import kotlin.concurrent.schedule
@@ -425,6 +427,36 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
             }
   }
 
+  // A failed HTTP read is not evidence that the audio format needs transcoding.
+  // Let ExoPlayer retain its position and retry the same source instead.
+  private class DirectPlayRetryPolicy : DefaultLoadErrorHandlingPolicy(Int.MAX_VALUE) {
+    override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+      val error = info.exception
+      val causes = generateSequence<Throwable>(error) { it.cause }.take(16).toList()
+      val http = causes.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+      val certificateFailure = causes.any {
+        it is SSLHandshakeException || it is SSLPeerUnverifiedException
+      }
+      val transient = !certificateFailure && if (http != null) {
+        http.responseCode == 408 || http.responseCode == 429 ||
+                http.responseCode in 500..599
+      } else {
+        causes.filterIsInstance<HttpDataSource.HttpDataSourceException>().any {
+          it.reason == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                  it.reason == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+        }
+      }
+      if (transient) {
+        // Back off while disconnected; a successful load resets ExoPlayer's count.
+        return minOf(30_000L, 1_000L shl (info.errorCount - 1).coerceIn(0, 5))
+      }
+      // Keep the original finite retry budget for format, permission and other
+      // permanent errors, despite the extended loader retry allowance above.
+      return if (info.errorCount > DEFAULT_MIN_LOADABLE_RETRY_COUNT) C.TIME_UNSET
+      else super.getRetryDelayMsFor(info)
+    }
+  }
+
   private fun initializeMPlayer() {
     val customLoadControl: LoadControl =
             DefaultLoadControl.Builder()
@@ -568,7 +600,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
         dataSourceFactory.setUserAgent(channelId)
         val factory = ProgressiveMediaSource.Factory(
                 directPlayDataSource(dataSourceFactory, playbackSession), extractorsFactory
-        )
+        ).setLoadErrorHandlingPolicy(DirectPlayRetryPolicy())
         directPlayFactory = factory
         mediaSource = factory.createMediaSource(mediaItems[0])
       } else {
