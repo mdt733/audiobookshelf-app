@@ -39,7 +39,7 @@ internal class RollingAudioCache(
     context: Context,
     session: PlaybackSession,
     private val mediaItems: List<MediaItem>,
-    upstream: DataSource.Factory
+    private val upstream: DataSource.Factory
 ) {
   companion object {
     private const val CHUNK = 1024L * 1024
@@ -132,7 +132,6 @@ internal class RollingAudioCache(
   private val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
   private fun canPrefetch(): Boolean {
-    if (synchronized(disk) { tracks.none { requireNotNull(sharedEvictor).accepts(it.key) } }) return false
     // The normal player retains its existing streaming permission handling.
     // Automatic additional transfers must never override a metered-data choice.
     if (connectivity.activeNetwork == null) return false
@@ -163,7 +162,7 @@ internal class RollingAudioCache(
     // file identity only when the server also supplies revision metadata.
     val cacheKey = if (scope.all { !it.isNullOrBlank() } &&
         !session.libraryItemId.isNullOrBlank() && !track.contentUrl.isBlank() &&
-        metadata?.mtimeMs != null && metadata.mtimeMs!! > 0 && size > 0) {
+        (metadata?.mtimeMs ?: 0.0) > 0 && size > 0 && metadata != null) {
       key(scope + listOf("file-v1", session.libraryItemId, session.episodeId,
           track.contentUrl, metadata.relPath, size, metadata.mtimeMs, metadata.ctimeMs))
     } else {
@@ -211,8 +210,6 @@ internal class RollingAudioCache(
             disk.startReadWriteNonBlocking(key, position, bounded(key, length))
           else null
         }
-    override fun startReadWrite(key: String, position: Long, length: Long): CacheSpan =
-        disk.startReadWrite(key, position, bounded(key, length))
   }
 
   private val factory = CacheDataSource.Factory()
@@ -245,12 +242,17 @@ internal class RollingAudioCache(
 
   private data class Range(val track: Track, val start: Long, val end: Long)
 
+  // MP3 index seeking grows its map during playback, so it cannot reliably
+  // locate audio two hours ahead. Leave those partial files to the player.
+  private fun usableSeekMap(index: Int): SeekMap? =
+      seekMaps[index]?.takeIf { it.isSeekable && it.javaClass.simpleName != "IndexSeeker" }
+
   private fun range(index: Int, start: Long, end: Long): Range? {
     val track = tracks[index]
     val size = ContentMetadata.getContentLength(disk.getContentMetadata(track.key))
     if (size <= 0 || track.duration <= 0 || end <= start) return null
-    val map = seekMaps[index]
-    if (map != null && map.isSeekable && map.javaClass.simpleName != "IndexSeeker") {
+    val map = usableSeekMap(index)
+    if (map != null) {
       val from = if (start == 0L) 0L else map.getSeekPoints(start * 1000).first.position
       val to = if (end >= track.duration) size else
         map.getSeekPoints(end * 1000).second.position + CHUNK
@@ -280,12 +282,12 @@ internal class RollingAudioCache(
       if (size <= 0 || track.duration <= 0) return if (i == index) null else total
       val start = if (i == index) player.currentPosition.coerceIn(0, track.duration) else 0L
       if (start >= track.duration) continue
-      val map = seekMaps[i]
+      val map = usableSeekMap(i)
       if (disk.getCachedLength(track.key, 0, size) == size) {
         total += track.duration - start
         continue
       }
-      if (map == null || !map.isSeekable || map.javaClass.simpleName == "IndexSeeker") {
+      if (map == null) {
         return if (i == index) null else total
       }
       val from = map.getSeekPoints(start * 1000).first.position
@@ -408,36 +410,52 @@ internal class RollingAudioCache(
       val size = ContentMetadata.getContentLength(disk.getContentMetadata(range.track.key))
       val length = minOf(-span, CHUNK, if (size > 0) size - position else CHUNK)
       if (length <= 0) return false
-      // Do not wait for a hole reserved by the foreground loader.
-      val reservation = boundedCache.startReadWriteNonBlocking(range.track.key, position, length)
-      if (reservation == null) {
+      // Acquire the actual write reservation once and keep it through commit.
+      // Unlike a CacheDataSource bypass, this never downloads a locked range
+      // merely to throw it away.
+      val hole = boundedCache.startReadWriteNonBlocking(range.track.key, position, length)
+      if (hole == null) {
         position += length
         continue
       }
-      if (reservation.isCached) continue
-      boundedCache.releaseHoleSpan(reservation)
-
-      val before = disk.getCachedBytes(range.track.key, position, length)
-      if (!synchronized(disk) { requireNotNull(sharedEvictor).accepts(range.track.key) }) return false
-      val source = factory.createDataSource()
+      if (hole.isCached) continue
       try {
-        source.open(DataSpec.Builder().setUri(range.track.uri).setPosition(position)
-            .setLength(length).build())
+        val count = if (hole.isOpenEnded) length else minOf(length, hole.length)
+        if (count <= 0) return false
+        return downloadRange(range.track, position, count, buffer)
+      } finally {
+        disk.releaseHoleSpan(hole)
+      }
+    }
+    return false
+  }
+
+  private suspend fun downloadRange(track: Track, position: Long, length: Long, buffer: ByteArray): Boolean {
+    val spec = DataSpec.Builder().setUri(track.uri).setKey(track.key)
+        .setPosition(position).setLength(length).build()
+    val source = upstream.createDataSource()
+    val sink = CacheDataSink(disk, C.LENGTH_UNSET.toLong())
+    try {
+      currentCoroutineContext().ensureActive()
+      if (!canPrefetch()) return false
+      if (!synchronized(disk) { requireNotNull(sharedEvictor).accepts(track.key) }) return false
+      source.open(spec)
+      try {
+        sink.open(spec)
         var left = length
         while (left > 0) {
           currentCoroutineContext().ensureActive()
           val read = source.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
-          if (read == C.RESULT_END_OF_INPUT) break
-          if (read == 0) break
+          if (read <= 0) break
+          sink.write(buffer, 0, read)
           left -= read
         }
       } finally {
-        source.close()
+        sink.close()
       }
-      // A foreground reader may have won the reservation between our probe
-      // and open(). Do not report progress or spin on an uncached bypass read.
-      return disk.getCachedBytes(range.track.key, position, length) > before
+    } finally {
+      source.close()
     }
-    return false
+    return disk.getCachedLength(track.key, position, length) > 0
   }
 }
