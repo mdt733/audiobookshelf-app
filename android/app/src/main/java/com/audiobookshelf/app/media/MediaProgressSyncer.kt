@@ -197,8 +197,26 @@ class MediaProgressSyncer(
     }
   }
 
+  // The last-session snapshot is also used when the playback service is gone.
+  // Keep it current independently of whether a server sync succeeds.
+  private fun rememberDirectPlayPosition(currentTime: Double) {
+    val session = playerNotificationService.currentPlaybackSession ?: return
+    val last = DeviceManager.deviceData.lastPlaybackSession ?: return
+    if (!session.isDirectPlay || last.id != session.id ||
+        last.serverConnectionConfigId != session.serverConnectionConfigId ||
+        last.userId != session.userId ||
+        !currentTime.isFinite() || currentTime < 0 || currentTime > session.getTotalDuration()) return
+    if (last.currentTime == currentTime) return
+    val snapshot = last.clone()
+    snapshot.currentTime = currentTime
+    snapshot.updatedAt = System.currentTimeMillis()
+    DeviceManager.setLastPlaybackSession(snapshot)
+  }
+
   fun seek() {
-    currentPlaybackSession?.currentTime = playerNotificationService.getCurrentTimeSeconds()
+    val currentTime = playerNotificationService.getCurrentTimeSeconds()
+    currentPlaybackSession?.currentTime = currentTime
+    rememberDirectPlayPosition(currentTime)
     Log.d(tag, "seek: $currentDisplayTitle, currentTime=${currentPlaybackSession?.currentTime}")
 
     if (currentPlaybackSession == null) {
@@ -224,6 +242,9 @@ class MediaProgressSyncer(
   }
 
   fun sync(shouldSyncServer: Boolean, currentTime: Double, cb: (SyncResult?) -> Unit) {
+    if (currentSessionId == playerNotificationService.currentPlaybackSession?.id) {
+      rememberDirectPlayPosition(currentTime)
+    }
     if (lastSyncTime <= 0) {
       Log.e(tag, "Last sync time is not set $lastSyncTime")
       return cb(null)
