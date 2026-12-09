@@ -80,16 +80,26 @@ internal class RollingAudioCache(
   // that same monitor so an old writer cannot repopulate a discarded book.
   private class BookCacheEvictor(private val maxBytes: Long) : CacheEvictor {
     private var allowed: Set<String>? = null // null during index restoration
+    private var window: Map<String, List<LongRange>> = emptyMap()
 
     fun accepts(key: String): Boolean = allowed?.contains(key) ?: true
 
     fun select(cache: Cache, keys: Set<String>) {
       allowed = keys.toSet()
+      window = emptyMap()
       for (key in cache.keys) {
         if (!accepts(key)) cache.removeResource(key)
       }
       trim(cache, 0)
     }
+
+    fun setWindow(ranges: Map<String, List<LongRange>>) {
+      window = ranges
+    }
+
+    private fun inWindow(span: CacheSpan): Boolean =
+        window[span.key]?.any { span.position <= it.last &&
+            span.position + span.length > it.first } == true
 
     override fun requiresCacheSpanTouches() = true
     override fun onCacheInitialized() {}
@@ -109,7 +119,8 @@ internal class RollingAudioCache(
       // not millions, of spans. No second index to keep in sync.
       val spans = cache.keys.flatMap { cache.getCachedSpans(it) }
           .sortedWith(compareBy<CacheSpan> { accepts(it.key) }
-              .thenBy { it.lastTouchTimestamp }.thenBy { it.key }.thenBy { it.position })
+              .thenBy { inWindow(it) }.thenBy { it.lastTouchTimestamp }
+              .thenBy { it.key }.thenBy { it.position })
       for (span in spans) {
         if (cache.cacheSpace <= (maxBytes - incoming).coerceAtLeast(0)) break
         cache.removeSpan(span)
@@ -162,6 +173,8 @@ internal class RollingAudioCache(
   }
   private val keys = tracks.associate { it.uri to it.key }
   private val seekMaps = ConcurrentHashMap<Int, SeekMap>()
+  private val smallBook = tracks.all { it.size > 0 } &&
+      tracks.sumOf { it.size } <= cacheLimitBytes * 7 / 8
 
   init {
     synchronized(disk) {
@@ -327,8 +340,6 @@ internal class RollingAudioCache(
       var remaining = AHEAD_MS
       // If the complete title fits with headroom, do not artificially stop
       // at the usual forward partition. The time target still applies.
-      val smallBook = tracks.all { it.size > 0 } &&
-          tracks.sumOf { it.size } <= cacheLimitBytes * 7 / 8
       var byteBudget = if (smallBook) cacheLimitBytes * 7 / 8 else cacheLimitBytes * 3 / 4
       for (i in index until tracks.size) {
         val duration = tracks[i].duration
@@ -367,6 +378,15 @@ internal class RollingAudioCache(
 
       val result = withContext(Dispatchers.IO) {
         try {
+          // Keep useful bytes ahead and behind in preference to stale seeks.
+          // Already cached headers and distant spans remain until space is needed.
+          synchronized(disk) {
+            val evictor = requireNotNull(sharedEvictor)
+            if (tracks.all { evictor.accepts(it.key) }) {
+              evictor.setWindow(ranges.groupBy { it.track.key }
+                  .mapValues { (_, entries) -> entries.map { it.start until it.end } })
+            }
+          }
           ranges.any { fillOne(it, buffer) }
         } catch (_: IOException) {
           false // The player owns error reporting; prefetch is best effort.
@@ -385,7 +405,8 @@ internal class RollingAudioCache(
         position += span
         continue
       }
-      val length = minOf(-span, CHUNK)
+      val size = ContentMetadata.getContentLength(disk.getContentMetadata(range.track.key))
+      val length = minOf(-span, CHUNK, if (size > 0) size - position else CHUNK)
       if (length <= 0) return false
       // Do not wait for a hole reserved by the foreground loader.
       val reservation = boundedCache.startReadWriteNonBlocking(range.track.key, position, length)
