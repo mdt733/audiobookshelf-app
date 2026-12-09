@@ -39,6 +39,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.channels.Channel
 
 /** A bounded, opportunistic disk cache for direct-play streams only. */
 internal class RollingAudioCache(
@@ -405,45 +407,65 @@ internal class RollingAudioCache(
   /** Read player state on its application thread; plan and transfer on IO. */
   suspend fun prefetch(player: ExoPlayer) {
     val buffer = ByteArray(64 * 1024)
-    while (currentCoroutineContext().isActive && !prefetchDisabled && !rangeUnsupported) {
-      if (!canPrefetch()) {
-        delay(3000)
-        continue
-      }
-      val index = player.currentMediaItemIndex
-      if (player.playbackState != Player.STATE_READY || !player.playWhenReady ||
-          index !in tracks.indices ||
-          (player.bufferedPosition - player.currentPosition < 15_000 &&
-              tracks[index].duration - player.currentPosition > 15_000)) {
-        // An ended item may be seeked and replayed without a new session.
-        delay(if (player.playWhenReady && player.playbackState != Player.STATE_ENDED) 2000 else 5000)
-        continue
-      }
-
-      val position = player.currentPosition
-      val result = withContext(Dispatchers.IO) {
-        currentCoroutineContext().ensureActive()
-        try {
-          if (cacheDirectory.usableSpace < MIN_FREE_BYTES) return@withContext false
-          val ranges = planRanges(index, position)
-          synchronized(disk) {
-            if (!evictor.isOwner(owner)) return@withContext false
-            evictor.setWindow(ranges.groupBy { it.track.key }
-                .mapValues { (_, entries) -> entries.map { it.start until it.end } })
-          }
-          ranges.any { fillOne(it, buffer) }
-        } catch (e: HttpDataSource.InvalidResponseCodeException) {
-          // Authentication, missing files and unsupported ranges require a
-          // new playback session, not a recurring background request.
-          if (e.responseCode in 400..499 && e.responseCode != 408 && e.responseCode != 429) {
-            prefetchDisabled = true
-          }
-          false
-        } catch (_: IOException) {
-          false // The player owns error reporting; prefetch is best effort.
+    // Reuse the player's events to wake a sleeping worker after seeks or resume.
+    val wake = Channel<Unit>(Channel.CONFLATED)
+    val listener = object : Player.Listener {
+      override fun onEvents(player: Player, events: Player.Events) {
+        if (events.contains(Player.EVENT_POSITION_DISCONTINUITY) ||
+            events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) ||
+            events.contains(Player.EVENT_PLAY_WHEN_READY_CHANGED)) {
+          wake.trySend(Unit)
         }
       }
-      delay(if (result) 100 else 5000)
+    }
+    suspend fun waitForWork(ms: Long) {
+      withTimeoutOrNull(ms) { wake.receive() }
+    }
+
+    player.addListener(listener)
+    try {
+      while (currentCoroutineContext().isActive && !prefetchDisabled && !rangeUnsupported) {
+        if (!canPrefetch()) {
+          waitForWork(3000)
+          continue
+        }
+        val index = player.currentMediaItemIndex
+        if (player.playbackState != Player.STATE_READY || !player.playWhenReady ||
+            index !in tracks.indices ||
+            (player.bufferedPosition - player.currentPosition < 15_000 &&
+                tracks[index].duration - player.currentPosition > 15_000)) {
+          // An ended item may be seeked and replayed without a new session.
+          waitForWork(if (player.playWhenReady && player.playbackState == Player.STATE_READY) 500 else 5000)
+          continue
+        }
+
+        val position = player.currentPosition
+        val result = withContext(Dispatchers.IO) {
+          currentCoroutineContext().ensureActive()
+          try {
+            if (cacheDirectory.usableSpace < MIN_FREE_BYTES) return@withContext false
+            val ranges = planRanges(index, position)
+            synchronized(disk) {
+              if (!evictor.isOwner(owner)) return@withContext false
+              evictor.setWindow(ranges.groupBy { it.track.key }
+                  .mapValues { (_, entries) -> entries.map { it.start until it.end } })
+            }
+            ranges.any { fillOne(it, buffer) }
+          } catch (e: HttpDataSource.InvalidResponseCodeException) {
+            // Authentication, missing files and unsupported ranges require a
+            // new playback session, not a recurring background request.
+            if (e.responseCode in 400..499 && e.responseCode != 408 && e.responseCode != 429) {
+              prefetchDisabled = true
+            }
+            false
+          } catch (_: IOException) {
+            false // The player owns error reporting; prefetch is best effort.
+          }
+        }
+        if (result) delay(100) else waitForWork(5000)
+      }
+    } finally {
+      player.removeListener(listener)
     }
   }
 
