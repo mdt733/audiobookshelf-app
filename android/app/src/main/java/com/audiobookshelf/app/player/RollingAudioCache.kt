@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
@@ -40,6 +41,8 @@ internal class RollingAudioCache(
     private const val CHUNK = 1024L * 1024
     private const val AHEAD_MS = 120 * 60 * 1000L
     private const val BEHIND_MS = 10 * 60 * 1000L
+    private const val FORWARD_BUDGET = 192L * 1024 * 1024
+    private const val REWIND_BUDGET = 32L * 1024 * 1024
     private var sharedCache: SimpleCache? = null
 
     // One SimpleCache per process. In-flight reads can finish when a service is
@@ -163,17 +166,27 @@ internal class RollingAudioCache(
       val position = player.currentPosition
       val ranges = mutableListOf<Range>()
       var remaining = AHEAD_MS
+      var byteBudget = FORWARD_BUDGET
       for (i in index until tracks.size) {
         val from = if (i == index) position else 0L
         val duration = tracks[i].duration
         val end = minOf(duration, from + remaining)
-        range(i, from, end)?.let { if (it.end > it.start) ranges.add(it) }
+        range(i, from, end)?.let {
+          val capped = it.copy(end = minOf(it.end, it.start + byteBudget))
+          if (capped.end > capped.start) {
+            ranges.add(capped)
+            byteBudget -= capped.end - capped.start
+          }
+        }
         remaining -= (end - from).coerceAtLeast(0)
-        if (remaining <= 0) break
+        if (remaining <= 0 || byteBudget <= 0) break
       }
       // Forward audio has priority. Fill a recent rewind gap only afterwards.
       range(index, (position - BEHIND_MS).coerceAtLeast(0), position)
-          ?.let { if (it.end > it.start) ranges.add(it) }
+          ?.let {
+            val capped = it.copy(start = maxOf(it.start, it.end - REWIND_BUDGET))
+            if (capped.end > capped.start) ranges.add(capped)
+          }
 
       val result = withContext(Dispatchers.IO) {
         try {
@@ -186,9 +199,10 @@ internal class RollingAudioCache(
     }
   }
 
-  private fun fillOne(range: Range, buffer: ByteArray): Boolean {
+  private suspend fun fillOne(range: Range, buffer: ByteArray): Boolean {
     var position = range.start
     while (position < range.end) {
+      currentCoroutineContext().ensureActive()
       val span = disk.getCachedLength(range.track.key, position, range.end - position)
       if (span > 0) {
         position += span
@@ -211,6 +225,7 @@ internal class RollingAudioCache(
             .setLength(length).build())
         var left = length
         while (left > 0) {
+          currentCoroutineContext().ensureActive()
           val read = source.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
           if (read == C.RESULT_END_OF_INPUT) break
           if (read == 0) break
