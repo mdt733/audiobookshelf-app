@@ -438,7 +438,7 @@ export default {
       else if (this.moreMenuSetting === 'theme') return this.themeOptionItems
       else if (this.moreMenuSetting === 'downloadUsingCellular') return this.downloadUsingCellularItems
       else if (this.moreMenuSetting === 'streamingUsingCellular') return this.streamingUsingCellularItems
-      else if (this.moreMenuSetting === 'streamingCacheMB') return [25, 50, 100, 200].map((value) => ({ text: value + ' MB', value }))
+      else if (this.moreMenuSetting === 'streamingCacheMB') return [25, 50, 100, 250, 500].map((value) => ({ text: value + ' MB', value }))
       else if (this.moreMenuSetting === 'androidAutoBrowseSeriesSequenceOrder') return this.androidAutoBrowseSeriesSequenceOrderItems
       else if (this.moreMenuSetting === 'jumpForward')
         return this.jumpForwardSecondsOptions.map((value) => ({
@@ -684,7 +684,7 @@ export default {
 
       this.settings.downloadUsingCellular = deviceSettings.downloadUsingCellular || 'ALWAYS'
       this.settings.streamingUsingCellular = deviceSettings.streamingUsingCellular || 'ALWAYS'
-      this.settings.streamingCacheMB = [25, 50, 100, 200].includes(deviceSettings.streamingCacheMB) ? deviceSettings.streamingCacheMB : 50
+      this.settings.streamingCacheMB = [25, 50, 100, 250, 500].includes(deviceSettings.streamingCacheMB) ? deviceSettings.streamingCacheMB : 50
 
       this.settings.androidAutoBrowseLimitForGrouping = deviceSettings.androidAutoBrowseLimitForGrouping
       this.settings.androidAutoBrowseSeriesSequenceOrder = deviceSettings.androidAutoBrowseSeriesSequenceOrder || 'ASC'
