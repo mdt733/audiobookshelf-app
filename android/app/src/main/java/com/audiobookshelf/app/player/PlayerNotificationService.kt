@@ -81,6 +81,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
   private val tag = "PlayerNotificationServ"
   private var prefetchJob: Job? = null
+  private var activeRollingCache: RollingAudioCache? = null
 
   interface ClientEventEmitter {
     fun onPlaybackSession(playbackSession: PlaybackSession)
@@ -482,6 +483,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     isClosed = false
     prefetchJob?.cancel()
     prefetchJob = null
+    activeRollingCache = null
 
     val mediaItems = playbackSession.getMediaItems(ctx)
     val playbackRateToUse = playbackRate ?: initialPlaybackRate ?: 1f
@@ -621,6 +623,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       currentPlayer.playWhenReady = playWhenReady
       currentPlayer.setPlaybackSpeed(playbackRateToUse)
 
+      activeRollingCache = rollingCache
       currentPlayer.prepare()
       rollingCache?.let { cache ->
         prefetchJob = metadataScope.launch {
@@ -773,6 +776,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
         Log.d(tag, "switchToPlayer: Switching to cast player from exo player stop exo player")
         prefetchJob?.cancel()
         prefetchJob = null
+        activeRollingCache = null
         mPlayer.stop()
       }
     } else {
@@ -1100,6 +1104,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     Log.d(tag, "closePlayback")
     prefetchJob?.cancel()
     prefetchJob = null
+    activeRollingCache = null
     val config = DeviceManager.serverConnectionConfig
 
     val isLocal = mediaProgressSyncer.currentIsLocal
@@ -1145,9 +1150,19 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     stopSelf()
   }
 
+  fun getStreamingCacheStatus(): StreamingCacheStatus? {
+    val cache = activeRollingCache ?: return null
+    if (currentPlayer != mPlayer) return null
+    return try {
+      StreamingCacheStatus(cache.cachedAheadMs(mPlayer)?.div(1000), cache.isNetworkAvailable())
+    } catch (_: Exception) {
+      null // A status estimate must never interrupt playback.
+    }
+  }
+
   fun sendClientMetadata(playerState: PlayerState) {
     val duration = currentPlaybackSession?.getTotalDuration() ?: 0.0
-    clientEventEmitter?.onMetadata(PlaybackMetadata(duration, getCurrentTimeSeconds(), playerState))
+    clientEventEmitter?.onMetadata(PlaybackMetadata(duration, getCurrentTimeSeconds(), playerState, getStreamingCacheStatus()))
   }
 
   fun getMediaPlayer(): String {
