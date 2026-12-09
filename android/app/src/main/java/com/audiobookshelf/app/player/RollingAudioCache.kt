@@ -45,19 +45,22 @@ internal class RollingAudioCache(
     private const val CHUNK = 1024L * 1024
     private const val AHEAD_MS = 120 * 60 * 1000L
     private const val BEHIND_MS = 10 * 60 * 1000L
-    private const val FORWARD_BUDGET = 192L * 1024 * 1024
-    private const val REWIND_BUDGET = 32L * 1024 * 1024
+    private var cacheLimitBytes = 256L * 1024 * 1024
     private var sharedCache: SimpleCache? = null
 
     // One SimpleCache per process. In-flight reads can finish when a service is
     // replaced, without racing a second instance opening the same directory.
     @Synchronized
     private fun getCache(context: Context): SimpleCache =
-        sharedCache ?: SimpleCache(
-            File(context.cacheDir, "streaming-audio"),
-            LeastRecentlyUsedCacheEvictor(256L * 1024 * 1024),
-            StandaloneDatabaseProvider(context.applicationContext)
-        ).also { sharedCache = it }
+        sharedCache ?: run {
+          val selected = DeviceManager.deviceData.deviceSettings?.streamingCacheMiB ?: 256
+          cacheLimitBytes = selected.coerceIn(50, 512).toLong() * 1024 * 1024
+          SimpleCache(
+              File(context.cacheDir, "streaming-audio"),
+              LeastRecentlyUsedCacheEvictor(cacheLimitBytes),
+              StandaloneDatabaseProvider(context.applicationContext)
+          ).also { sharedCache = it }
+        }
   }
 
   private val disk = getCache(context)
@@ -188,6 +191,52 @@ internal class RollingAudioCache(
     return null
   }
 
+  // Estimate contiguous media time, stopping at the first missing byte range.
+  // Never interpret the total cache size (which may include other books) as
+  // playable time. A partial file without a reliable map is unknown.
+  fun cachedAheadMs(player: ExoPlayer): Long? {
+    val index = player.currentMediaItemIndex
+    if (index !in tracks.indices || player.playbackState == Player.STATE_IDLE) return null
+    var total = 0L
+    for (i in index until tracks.size) {
+      val track = tracks[i]
+      val size = ContentMetadata.getContentLength(disk.getContentMetadata(track.key))
+      if (size <= 0 || track.duration <= 0) return if (i == index) null else total
+      val start = if (i == index) player.currentPosition.coerceIn(0, track.duration) else 0L
+      if (start >= track.duration) continue
+      val map = seekMaps[i]
+      if (disk.getCachedLength(track.key, 0, size) == size) {
+        total += track.duration - start
+        continue
+      }
+      if (map == null || !map.isSeekable || map.javaClass.simpleName == "IndexSeeker") {
+        return if (i == index) null else total
+      }
+      val from = map.getSeekPoints(start * 1000).first.position
+      if (from < 0 || from >= size) return total
+      val bytes = disk.getCachedLength(track.key, from, size - from)
+      if (bytes <= 0) return total
+      if (from + bytes >= size) {
+        total += track.duration - start
+        continue
+      }
+      // Seek maps describe approximate byte boundaries, not decoded samples.
+      // Leave a margin at the edge of a partial span.
+      val safeEnd = from + bytes - 64 * 1024
+      var low = start
+      var high = track.duration
+      while (high - low > 1000) {
+        val mid = low + (high - low) / 2
+        if (map.getSeekPoints(mid * 1000).second.position <= safeEnd) low = mid
+        else high = mid
+      }
+      return total + low - start
+    }
+    return total
+  }
+
+  fun isNetworkAvailable(): Boolean = connectivity.activeNetwork != null
+
   /** Run on the player's application thread; only byte transfers run on IO. */
   suspend fun prefetch(player: ExoPlayer) {
     val buffer = ByteArray(64 * 1024)
@@ -208,7 +257,7 @@ internal class RollingAudioCache(
       val position = player.currentPosition
       val ranges = mutableListOf<Range>()
       var remaining = AHEAD_MS
-      var byteBudget = FORWARD_BUDGET
+      var byteBudget = cacheLimitBytes * 3 / 4
       for (i in index until tracks.size) {
         val duration = tracks[i].duration
         val from = if (i == index) position.coerceIn(0, duration.coerceAtLeast(0)) else 0L
@@ -228,7 +277,7 @@ internal class RollingAudioCache(
       // Forward audio has priority. Include preceding files in the rewind
       // window when their ranges are known, without inventing a seek map.
       var rewindTime = BEHIND_MS
-      var rewindBytes = REWIND_BUDGET
+      var rewindBytes = cacheLimitBytes / 8
       for (i in index downTo 0) {
         val end = if (i == index) position.coerceIn(0, tracks[i].duration.coerceAtLeast(0)) else tracks[i].duration
         if (end <= 0) continue
