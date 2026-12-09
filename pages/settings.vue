@@ -162,8 +162,8 @@
     <div v-if="$platform === 'android'" class="py-3">
       <div class="flex items-center">
         <p class="pr-4 w-36">{{ $strings.LabelStreamingCacheLimit }}</p>
-        <div @click.stop="moreMenuSetting = 'streamingCacheMiB'; showMoreMenuDialog = true">
-          <ui-text-input :value="settings.streamingCacheMiB + ' MiB'" readonly append-icon="expand_more" style="max-width: 200px" />
+        <div @click.stop="moreMenuSetting = 'streamingCacheMB'; showMoreMenuDialog = true">
+          <ui-text-input :value="settings.streamingCacheMB + ' MB'" readonly append-icon="expand_more" style="max-width: 200px" />
         </div>
       </div>
       <p class="text-xs text-fg-muted mt-2">{{ $strings.LabelStreamingCacheLimitHelp }}</p>
@@ -232,7 +232,7 @@ export default {
         languageCode: 'en-us',
         downloadUsingCellular: 'ALWAYS',
         streamingUsingCellular: 'ALWAYS',
-        streamingCacheMiB: 256,
+        streamingCacheMB: 250,
         androidAutoBrowseLimitForGrouping: 100,
         androidAutoBrowseSeriesSequenceOrder: 'ASC'
       },
@@ -438,7 +438,7 @@ export default {
       else if (this.moreMenuSetting === 'theme') return this.themeOptionItems
       else if (this.moreMenuSetting === 'downloadUsingCellular') return this.downloadUsingCellularItems
       else if (this.moreMenuSetting === 'streamingUsingCellular') return this.streamingUsingCellularItems
-      else if (this.moreMenuSetting === 'streamingCacheMiB') return [50, 100, 256, 512].map((value) => ({ text: value + ' MiB', value }))
+      else if (this.moreMenuSetting === 'streamingCacheMB') return [50, 100, 250, 500].map((value) => ({ text: value + ' MB', value }))
       else if (this.moreMenuSetting === 'androidAutoBrowseSeriesSequenceOrder') return this.androidAutoBrowseSeriesSequenceOrderItems
       else if (this.moreMenuSetting === 'jumpForward')
         return this.jumpForwardSecondsOptions.map((value) => ({
@@ -459,7 +459,7 @@ export default {
       if (this.moreMenuSetting === 'theme') return this.theme
       if (this.moreMenuSetting === 'downloadUsingCellular') return this.settings.downloadUsingCellular
       if (this.moreMenuSetting === 'streamingUsingCellular') return this.settings.streamingUsingCellular
-      if (this.moreMenuSetting === 'streamingCacheMiB') return this.settings.streamingCacheMiB
+      if (this.moreMenuSetting === 'streamingCacheMB') return this.settings.streamingCacheMB
       if (this.moreMenuSetting === 'androidAutoBrowseSeriesSequenceOrder') return this.settings.androidAutoBrowseSeriesSequenceOrder
       if (this.moreMenuSetting === 'shakeSensitivity') return this.settings.shakeSensitivity
       if (this.moreMenuSetting === 'hapticFeedback') return this.settings.hapticFeedback
@@ -537,8 +537,8 @@ export default {
       } else if (this.moreMenuSetting === 'streamingUsingCellular') {
         this.settings.streamingUsingCellular = action
         this.saveSettings()
-      } else if (this.moreMenuSetting === 'streamingCacheMiB') {
-        this.settings.streamingCacheMiB = Number(action)
+      } else if (this.moreMenuSetting === 'streamingCacheMB') {
+        this.settings.streamingCacheMB = Number(action)
         this.saveSettings()
       } else if (this.moreMenuSetting === 'androidAutoBrowseSeriesSequenceOrder') {
         this.settings.androidAutoBrowseSeriesSequenceOrder = action
@@ -684,7 +684,7 @@ export default {
 
       this.settings.downloadUsingCellular = deviceSettings.downloadUsingCellular || 'ALWAYS'
       this.settings.streamingUsingCellular = deviceSettings.streamingUsingCellular || 'ALWAYS'
-      this.settings.streamingCacheMiB = [50, 100, 256, 512].includes(deviceSettings.streamingCacheMiB) ? deviceSettings.streamingCacheMiB : 256
+      this.settings.streamingCacheMB = [50, 100, 250, 500].includes(deviceSettings.streamingCacheMB) ? deviceSettings.streamingCacheMB : 250
 
       this.settings.androidAutoBrowseLimitForGrouping = deviceSettings.androidAutoBrowseLimitForGrouping
       this.settings.androidAutoBrowseSeriesSequenceOrder = deviceSettings.androidAutoBrowseSeriesSequenceOrder || 'ASC'
