@@ -1,5 +1,9 @@
 # Audiobookshelf Mobile App
 
+> **Unofficial personal fork.** This is a small experimental fork of the [original Audiobookshelf mobile app](https://github.com/advplyr/audiobookshelf-app), focused on improving Android playback reliability through bounded rolling audio caching and graceful recovery from intermittent network connectivity. All credit for the original application goes to the Audiobookshelf developers and contributors. This fork is not an official release or affiliated with the upstream maintainers; issues introduced by these changes belong here, not upstream. The original GPL-3.0 licence and attribution are retained.
+>
+> Development is on the [`rolling-cache` branch](https://github.com/mdt733/audiobookshelf-app/tree/rolling-cache). The playback changes are experimental and have not yet been verified on a device.
+
 Audiobookshelf is a self-hosted audiobook and podcast server.
 
 ### Android (beta)
