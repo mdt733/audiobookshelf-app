@@ -410,13 +410,13 @@ internal class RollingAudioCache(
         delay(3000)
         continue
       }
-      if (player.playbackState == Player.STATE_ENDED) return
       val index = player.currentMediaItemIndex
       if (player.playbackState != Player.STATE_READY || !player.playWhenReady ||
           index !in tracks.indices ||
           (player.bufferedPosition - player.currentPosition < 15_000 &&
               tracks[index].duration - player.currentPosition > 15_000)) {
-        delay(2000)
+        // An ended item may be seeked and replayed without a new session.
+        delay(if (player.playWhenReady && player.playbackState != Player.STATE_ENDED) 2000 else 5000)
         continue
       }
 
@@ -498,8 +498,9 @@ internal class RollingAudioCache(
         position += span
         continue
       }
-      // The planner has already clamped the range to the file length.
-      val length = minOf(-span, CHUNK, range.end - position)
+      // Foreground loading may discover a shorter resource after planning.
+      val size = ContentMetadata.getContentLength(boundedCache.getContentMetadata(range.track.key))
+      val length = minOf(-span, CHUNK, range.end - position, size - position)
       if (length <= 0) return false
       // Acquire the actual write reservation once and keep it through commit.
       // Unlike a CacheDataSource bypass, this never downloads a locked range
