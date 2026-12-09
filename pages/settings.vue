@@ -159,6 +159,16 @@
       </div>
     </div>
 
+    <div v-if="$platform === 'android'" class="py-3">
+      <div class="flex items-center">
+        <p class="pr-4 w-36">Streaming cache limit</p>
+        <div @click.stop="moreMenuSetting = 'streamingCacheMiB'; showMoreMenuDialog = true">
+          <ui-text-input :value="settings.streamingCacheMiB + ' MiB'" readonly append-icon="expand_more" style="max-width: 200px" />
+        </div>
+      </div>
+      <p class="text-xs text-fg-muted mt-2">Temporary audio only. Fully close and reopen the app to apply the new limit. Downloads are unaffected.</p>
+    </div>
+
     <!-- Android Auto settings -->
     <template v-if="!isiOS">
       <p class="uppercase text-xs font-semibold text-fg-muted mb-2 mt-10">{{ $strings.HeaderAndroidAutoSettings }}</p>
@@ -222,6 +232,7 @@ export default {
         languageCode: 'en-us',
         downloadUsingCellular: 'ALWAYS',
         streamingUsingCellular: 'ALWAYS',
+        streamingCacheMiB: 256,
         androidAutoBrowseLimitForGrouping: 100,
         androidAutoBrowseSeriesSequenceOrder: 'ASC'
       },
@@ -427,6 +438,7 @@ export default {
       else if (this.moreMenuSetting === 'theme') return this.themeOptionItems
       else if (this.moreMenuSetting === 'downloadUsingCellular') return this.downloadUsingCellularItems
       else if (this.moreMenuSetting === 'streamingUsingCellular') return this.streamingUsingCellularItems
+      else if (this.moreMenuSetting === 'streamingCacheMiB') return [50, 100, 256, 512].map((value) => ({ text: value + ' MiB', value }))
       else if (this.moreMenuSetting === 'androidAutoBrowseSeriesSequenceOrder') return this.androidAutoBrowseSeriesSequenceOrderItems
       else if (this.moreMenuSetting === 'jumpForward')
         return this.jumpForwardSecondsOptions.map((value) => ({
@@ -447,6 +459,7 @@ export default {
       if (this.moreMenuSetting === 'theme') return this.theme
       if (this.moreMenuSetting === 'downloadUsingCellular') return this.settings.downloadUsingCellular
       if (this.moreMenuSetting === 'streamingUsingCellular') return this.settings.streamingUsingCellular
+      if (this.moreMenuSetting === 'streamingCacheMiB') return this.settings.streamingCacheMiB
       if (this.moreMenuSetting === 'androidAutoBrowseSeriesSequenceOrder') return this.settings.androidAutoBrowseSeriesSequenceOrder
       if (this.moreMenuSetting === 'shakeSensitivity') return this.settings.shakeSensitivity
       if (this.moreMenuSetting === 'hapticFeedback') return this.settings.hapticFeedback
@@ -523,6 +536,9 @@ export default {
         this.saveSettings()
       } else if (this.moreMenuSetting === 'streamingUsingCellular') {
         this.settings.streamingUsingCellular = action
+        this.saveSettings()
+      } else if (this.moreMenuSetting === 'streamingCacheMiB') {
+        this.settings.streamingCacheMiB = Number(action)
         this.saveSettings()
       } else if (this.moreMenuSetting === 'androidAutoBrowseSeriesSequenceOrder') {
         this.settings.androidAutoBrowseSeriesSequenceOrder = action
@@ -668,6 +684,7 @@ export default {
 
       this.settings.downloadUsingCellular = deviceSettings.downloadUsingCellular || 'ALWAYS'
       this.settings.streamingUsingCellular = deviceSettings.streamingUsingCellular || 'ALWAYS'
+      this.settings.streamingCacheMiB = [50, 100, 256, 512].includes(deviceSettings.streamingCacheMiB) ? deviceSettings.streamingCacheMiB : 256
 
       this.settings.androidAutoBrowseLimitForGrouping = deviceSettings.androidAutoBrowseLimitForGrouping
       this.settings.androidAutoBrowseSeriesSequenceOrder = deviceSettings.androidAutoBrowseSeriesSequenceOrder || 'ASC'
