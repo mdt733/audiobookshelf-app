@@ -42,7 +42,6 @@ import com.audiobookshelf.app.plugins.AbsLogger
 import com.audiobookshelf.app.server.ApiHandler
 import com.google.android.exoplayer2.*
 import com.google.android.exoplayer2.audio.AudioAttributes
-import com.google.android.exoplayer2.database.StandaloneDatabaseProvider
 import com.google.android.exoplayer2.ext.mediasession.MediaSessionConnector
 import com.google.android.exoplayer2.ext.mediasession.MediaSessionConnector.CustomActionProvider
 import com.google.android.exoplayer2.ext.mediasession.TimelineQueueNavigator
@@ -53,13 +52,8 @@ import com.google.android.exoplayer2.source.ProgressiveMediaSource
 import com.google.android.exoplayer2.source.hls.HlsMediaSource
 import com.google.android.exoplayer2.ui.PlayerNotificationManager
 import com.google.android.exoplayer2.upstream.*
-import com.google.android.exoplayer2.upstream.cache.CacheDataSource
-import com.google.android.exoplayer2.upstream.cache.LeastRecentlyUsedCacheEvictor
-import com.google.android.exoplayer2.upstream.cache.SimpleCache
-import java.io.File
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
-import java.security.MessageDigest
 import java.util.*
 import kotlin.concurrent.schedule
 import kotlinx.coroutines.CoroutineScope
@@ -68,6 +62,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 
 const val SLEEP_TIMER_WAKE_UP_EXPIRATION = 120000L // 2m
 const val PLAYER_CAST = "cast-player"
@@ -84,7 +80,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   private val tag = "PlayerNotificationServ"
-  private var streamingCache: SimpleCache? = null
+  private var prefetchJob: Job? = null
 
   interface ClientEventEmitter {
     fun onPlaybackSession(playbackSession: PlaybackSession)
@@ -211,9 +207,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     DeviceManager.widgetUpdater?.onPlayerChanged(this)
 
     playerNotificationManager.setPlayer(null)
+    prefetchJob?.cancel()
     mPlayer.release()
-    streamingCache?.release()
-    streamingCache = null
     castPlayer?.release()
     mediaSession.release()
     mediaProgressSyncer.reset()
@@ -396,37 +391,6 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     currentPlayer = mPlayer
   }
 
-  // Keep streamed bytes separate from user-managed downloads. A disk budget is a
-  // safety limit, not a guarantee of a particular amount of playable audio.
-  private fun directPlayDataSource(
-          upstream: DataSource.Factory,
-          session: PlaybackSession
-  ): DataSource.Factory {
-    val cache = streamingCache ?: try {
-      SimpleCache(
-              File(cacheDir, "streaming-audio"),
-              LeastRecentlyUsedCacheEvictor(256L * 1024 * 1024),
-              StandaloneDatabaseProvider(applicationContext)
-      ).also { streamingCache = it }
-    } catch (e: Exception) {
-      Log.w(tag, "Streaming cache unavailable; using network playback", e)
-      return upstream
-    }
-
-    // Session-scoped keys deliberately avoid sharing cached bytes between
-    // accounts or playback sessions. Do not store authentication URLs as keys.
-    val scope = "${session.serverConnectionConfigId}:${session.userId}:${session.id}"
-    return CacheDataSource.Factory()
-            .setCache(cache)
-            .setUpstreamDataSourceFactory(upstream)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-            .setCacheKeyFactory { spec ->
-              MessageDigest.getInstance("SHA-256")
-                      .digest("$scope:${spec.key ?: spec.uri}".toByteArray(Charsets.UTF_8))
-                      .joinToString("") { "%02x".format(it.toInt() and 0xff) }
-            }
-  }
-
   // A failed HTTP read is not evidence that the audio format needs transcoding.
   // Let ExoPlayer retain its position and retry the same source instead.
   private class DirectPlayRetryPolicy : DefaultLoadErrorHandlingPolicy(Int.MAX_VALUE) {
@@ -516,6 +480,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     }
 
     isClosed = false
+    prefetchJob?.cancel()
+    prefetchJob = null
 
     val mediaItems = playbackSession.getMediaItems(ctx)
     val playbackRateToUse = playbackRate ?: initialPlaybackRate ?: 1f
@@ -566,7 +532,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     if (mPlayer == currentPlayer) {
       val mediaSource: MediaSource
-      var directPlayFactory: ProgressiveMediaSource.Factory? = null
+      var directPlaySources: ((Int) -> MediaSource)? = null
+      var rollingCache: RollingAudioCache? = null
 
       if (playbackSession.isLocal) {
         AbsLogger.info("PlayerNotificationService", "preparePlayer: Playing local item ${currentPlaybackSession?.mediaItemId}.")
@@ -598,11 +565,22 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
         }
 
         dataSourceFactory.setUserAgent(channelId)
-        val factory = ProgressiveMediaSource.Factory(
-                directPlayDataSource(dataSourceFactory, playbackSession), extractorsFactory
-        ).setLoadErrorHandlingPolicy(DirectPlayRetryPolicy())
-        directPlayFactory = factory
-        mediaSource = factory.createMediaSource(mediaItems[0])
+        val retryPolicy = DirectPlayRetryPolicy()
+        val cache = try {
+          RollingAudioCache(ctx, playbackSession, mediaItems, dataSourceFactory)
+        } catch (e: Exception) {
+          Log.w(tag, "Streaming cache unavailable; using network playback", e)
+          null
+        }
+        rollingCache = cache
+        val factory = ProgressiveMediaSource.Factory(dataSourceFactory, extractorsFactory)
+                .setLoadErrorHandlingPolicy(retryPolicy)
+        val sources: (Int) -> MediaSource = { index ->
+          cache?.mediaSource(index, extractorsFactory, retryPolicy)
+                  ?: factory.createMediaSource(mediaItems[index])
+        }
+        directPlaySources = sources
+        mediaSource = sources(0)
       } else {
         AbsLogger.info("PlayerNotificationService", "preparePlayer: Playing HLS stream of item ${currentPlaybackSession?.mediaItemId}.")
         val dataSourceFactory = DefaultHttpDataSource.Factory()
@@ -617,8 +595,9 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       // Add remaining media items if multi-track
       if (mediaItems.size > 1) {
         val remainingItems = mediaItems.subList(1, mediaItems.size)
-        if (directPlayFactory != null) {
-          mPlayer.addMediaSources(remainingItems.map { directPlayFactory.createMediaSource(it) })
+        val sources = directPlaySources
+        if (sources != null) {
+          mPlayer.addMediaSources((1 until mediaItems.size).map(sources))
         } else {
           currentPlayer.addMediaItems(remainingItems)
         }
@@ -643,6 +622,17 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       currentPlayer.setPlaybackSpeed(playbackRateToUse)
 
       currentPlayer.prepare()
+      rollingCache?.let { cache ->
+        prefetchJob = metadataScope.launch {
+          try {
+            cache.prefetch(mPlayer)
+          } catch (e: CancellationException) {
+            throw e
+          } catch (e: Exception) {
+            Log.w(tag, "Streaming prefetch stopped; playback continues", e)
+          }
+        }
+      }
     } else if (castPlayer != null) {
       val currentTrackIndex = playbackSession.getCurrentTrackIndex()
       val currentTrackTime = playbackSession.getCurrentTrackTimeMs()
@@ -781,6 +771,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
         return
       } else {
         Log.d(tag, "switchToPlayer: Switching to cast player from exo player stop exo player")
+        prefetchJob?.cancel()
+        prefetchJob = null
         mPlayer.stop()
       }
     } else {
@@ -1106,6 +1098,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
   fun closePlayback(calledOnError: Boolean? = false) {
     Log.d(tag, "closePlayback")
+    prefetchJob?.cancel()
+    prefetchJob = null
     val config = DeviceManager.serverConnectionConfig
 
     val isLocal = mediaProgressSyncer.currentIsLocal
