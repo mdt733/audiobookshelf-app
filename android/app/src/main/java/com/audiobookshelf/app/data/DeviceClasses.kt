@@ -173,7 +173,7 @@ data class DeviceSettings(
         var streamingUsingCellular: StreamingUsingCellularSetting,
         var androidAutoBrowseLimitForGrouping: Int,
         var androidAutoBrowseSeriesSequenceOrder: AndroidAutoBrowseSeriesSequenceOrderSetting,
-        var streamingCacheMB: Int = 250
+        var streamingCacheMB: Int = 50
 ) {
   companion object {
     // Static method to get default device settings
