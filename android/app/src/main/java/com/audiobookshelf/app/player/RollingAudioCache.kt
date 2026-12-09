@@ -48,6 +48,7 @@ internal class RollingAudioCache(
 ) {
   companion object {
     private const val CHUNK = 1024L * 1024
+    private const val MIN_FREE_BYTES = 64L * 1024 * 1024
     private const val AHEAD_MS = 120 * 60 * 1000L
     private const val BEHIND_MS = 10 * 60 * 1000L
     private var cacheLimitBytes = 256L * 1024 * 1024
@@ -75,6 +76,12 @@ internal class RollingAudioCache(
               evictor,
               StandaloneDatabaseProvider(context.applicationContext)
           ).also {
+            try {
+              it.checkInitialization()
+            } catch (e: IOException) {
+              it.release()
+              throw e
+            }
             sharedEvictor = evictor
             sharedCache = it
           }
@@ -164,6 +171,8 @@ internal class RollingAudioCache(
   }
 
   private val disk = getCache(context)
+  private val cacheDirectory = File(context.cacheDir, "streaming-audio")
+  @Volatile private var prefetchDisabled = false
   private val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
   private fun canPrefetch(): Boolean {
@@ -240,7 +249,10 @@ internal class RollingAudioCache(
     }
     override fun startReadWriteNonBlocking(key: String, position: Long, length: Long): CacheSpan? =
         synchronized(disk) {
-          if (requireNotNull(sharedEvictor).accepts(key))
+          // Preserve cache reads even when storage is tight. Declining a new
+          // write reservation lets CacheDataSource stream normally instead.
+          if (requireNotNull(sharedEvictor).accepts(key) &&
+              (disk.isCached(key, position, 1) || cacheDirectory.usableSpace >= MIN_FREE_BYTES))
             disk.startReadWriteNonBlocking(key, position, bounded(key, length))
           else null
         }
@@ -359,7 +371,7 @@ internal class RollingAudioCache(
   /** Read player state on its application thread; plan and transfer on IO. */
   suspend fun prefetch(player: ExoPlayer) {
     val buffer = ByteArray(64 * 1024)
-    while (currentCoroutineContext().isActive) {
+    while (currentCoroutineContext().isActive && !prefetchDisabled) {
       if (!canPrefetch()) {
         delay(3000)
         continue
@@ -382,6 +394,7 @@ internal class RollingAudioCache(
       val result = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         try {
+          if (cacheDirectory.usableSpace < MIN_FREE_BYTES) return@withContext false
           val ranges = planRanges(index, position)
           synchronized(disk) {
             val evictor = requireNotNull(sharedEvictor)
@@ -391,6 +404,13 @@ internal class RollingAudioCache(
             }
           }
           ranges.any { fillOne(it, buffer) }
+        } catch (e: HttpDataSource.InvalidResponseCodeException) {
+          // Authentication, missing files and unsupported ranges require a
+          // new playback session, not a recurring background request.
+          if (e.responseCode in 400..499 && e.responseCode != 408 && e.responseCode != 429) {
+            prefetchDisabled = true
+          }
+          false
         } catch (_: IOException) {
           false // The player owns error reporting; prefetch is best effort.
         }
@@ -411,12 +431,10 @@ internal class RollingAudioCache(
       if (duration <= from) continue
       val end = minOf(duration, from + remaining)
       val planned = range(i, from, end, CHUNK) ?: break
-      planned.let {
-        val capped = it.copy(end = minOf(it.end, it.start + byteBudget))
-        if (capped.end > capped.start) {
-          ranges.add(capped)
-          byteBudget -= capped.end - capped.start
-        }
+      val capped = planned.copy(end = minOf(planned.end, planned.start + byteBudget))
+      if (capped.end > capped.start) {
+        ranges.add(capped)
+        byteBudget -= capped.end - capped.start
       }
       remaining -= (end - from).coerceAtLeast(0)
       if (remaining <= 0 || byteBudget <= 0) break
@@ -453,7 +471,8 @@ internal class RollingAudioCache(
         continue
       }
       val size = ContentMetadata.getContentLength(disk.getContentMetadata(range.track.key))
-      val length = minOf(-span, CHUNK, if (size > 0) size - position else CHUNK)
+      if (size <= 0) return false
+      val length = minOf(-span, CHUNK, size - position)
       if (length <= 0) return false
       // Acquire the actual write reservation once and keep it through commit.
       // Unlike a CacheDataSource bypass, this never downloads a locked range
@@ -489,6 +508,13 @@ internal class RollingAudioCache(
       if (!canPrefetch()) return false
       if (!synchronized(disk) { requireNotNull(sharedEvictor).accepts(track.key) }) return false
       source.open(spec)
+      if (source is HttpDataSource && source.responseCode == 200 &&
+          (position > 0 || length < track.size)) {
+        // A server that ignores Range may make Exo discard the prefix on
+        // every request. Stop speculative transfers for this session.
+        prefetchDisabled = true
+        return false
+      }
       try {
         sink.open(spec)
         var left = length
