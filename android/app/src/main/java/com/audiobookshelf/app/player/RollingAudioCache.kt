@@ -69,7 +69,7 @@ internal class RollingAudioCache(
     private fun getStore(context: Context): CacheStore =
         sharedStore ?: run {
           val selected = DeviceManager.deviceData.deviceSettings?.streamingCacheMB ?: 50
-          val limit = (selected.takeIf { it in listOf(25, 50, 100, 200) } ?: 50).toLong() * 1_000_000
+          val limit = (selected.takeIf { it in listOf(25, 50, 100, 250, 500) } ?: 50).toLong() * 1_000_000
           val evictor = BookCacheEvictor(limit)
           val disk = SimpleCache(
               File(context.cacheDir, "streaming-audio"),
