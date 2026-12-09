@@ -208,11 +208,11 @@ export default {
       if (this.$platform !== 'android' || !this.isDirectPlayMethod || this.isCasting || !this.cacheStatus) return ''
       const offline = !this.cacheStatus.networkAvailable || !this.$store.state.networkConnected
       const seconds = this.cacheStatus.cachedAheadSeconds
-      const prefix = offline ? 'Connection lost · ' : ''
-      if (seconds == null) return offline ? 'Connection lost · Cache duration unknown' : 'Caching audio'
-      if (seconds < 60) return prefix + (offline ? 'Under 1 min cached' : 'Filling cache')
-      const minutes = Math.floor(seconds / 60)
-      return prefix + '~' + minutes + ' min cached ahead'
+      let label
+      if (seconds == null) label = offline ? this.$strings.LabelStreamingCacheDurationUnknown : this.$strings.LabelStreamingCacheFilling
+      else if (seconds < 60) label = offline ? this.$strings.LabelStreamingCacheUnderMinute : this.$strings.LabelStreamingCacheFilling
+      else label = this.$getString('LabelStreamingCacheAhead', [this.$formatNumber(Math.floor(seconds / 60))])
+      return offline ? this.$getString('LabelStreamingCacheOffline', [label]) : label
     },
     theme() {
       return document.documentElement.dataset.theme || 'dark'
