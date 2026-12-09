@@ -113,7 +113,7 @@ internal class RollingAudioCache(
 
   // SimpleCache invokes the callbacks under its own monitor. Selection uses
   // that same monitor so an old writer cannot repopulate a discarded book.
-  internal class BookCacheEvictor(private val maxBytes: Long) : CacheEvictor {
+  private class BookCacheEvictor(private val maxBytes: Long) : CacheEvictor {
     private var allowed: Set<String>? = null // null during index restoration
     private var window: Map<String, List<LongRange>> = emptyMap()
 
@@ -205,14 +205,13 @@ internal class RollingAudioCache(
     }
     Track(uri, cacheKey, size, track.durationMs)
   }
-  private val keys = tracks.associate { it.uri to it.key }
   private val seekMaps = ConcurrentHashMap<Int, SeekMap>()
   private val smallBook = tracks.all { it.size > 0 } &&
       tracks.sumOf { it.size } <= cacheLimitBytes * 7 / 8
 
   init {
     synchronized(disk) {
-      requireNotNull(sharedEvictor).select(disk, tracks.map { it.key }.toSet())
+      requireNotNull(sharedEvictor).select(disk, tracks.filter { it.size > 0 }.map { it.key }.toSet())
     }
     // Direct-play tracks are the original files. Supply their known length so
     // limiting hole reservations does not hide the resource length from Exo.
@@ -251,9 +250,15 @@ internal class RollingAudioCache(
       .setCache(boundedCache)
       .setUpstreamDataSourceFactory(upstream)
       .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-      .setCacheKeyFactory { spec -> keys[spec.uri] ?: sessionKey(spec.uri) }
 
   fun mediaSource(index: Int, extractors: ExtractorsFactory, retry: LoadErrorHandlingPolicy): ProgressiveMediaSource {
+    val track = tracks[index]
+    // Without a trustworthy file length, leave normal streaming alone rather
+    // than creating an open-ended cache write that could exceed the budget.
+    if (track.size <= 0) {
+      return ProgressiveMediaSource.Factory(upstream, extractors)
+          .setLoadErrorHandlingPolicy(retry).createMediaSource(mediaItems[index])
+    }
     // Wrap the adapter rather than the individual extractors, preserving Exo's
     // format detection and its special MP3 seeking behaviour.
     val extractorFactory = ProgressiveMediaExtractor.Factory {
@@ -271,8 +276,9 @@ internal class RollingAudioCache(
         }
       }
     }
+    val item = mediaItems[index].buildUpon().setCustomCacheKey(track.key).build()
     return ProgressiveMediaSource.Factory(factory, extractorFactory)
-        .setLoadErrorHandlingPolicy(retry).createMediaSource(mediaItems[index])
+        .setLoadErrorHandlingPolicy(retry).createMediaSource(item)
   }
 
   private data class Range(val track: Track, val start: Long, val end: Long)
@@ -282,7 +288,7 @@ internal class RollingAudioCache(
   private fun usableSeekMap(index: Int): SeekMap? =
       seekMaps[index]?.takeIf { it.isSeekable && it.javaClass.simpleName != "IndexSeeker" }
 
-  private fun range(index: Int, start: Long, end: Long): Range? {
+  private fun range(index: Int, start: Long, end: Long, padding: Long = 0): Range? {
     val track = tracks[index]
     val size = ContentMetadata.getContentLength(disk.getContentMetadata(track.key))
     if (size <= 0 || track.duration <= 0 || end <= start) return null
@@ -290,14 +296,14 @@ internal class RollingAudioCache(
     if (map != null) {
       val from = if (start == 0L) 0L else map.getSeekPoints(start * 1000).first.position
       val to = if (end >= track.duration) size else
-        map.getSeekPoints(end * 1000).second.position + CHUNK
+        map.getSeekPoints(end * 1000).second.position + padding
       return Range(track, from.coerceIn(0, size), to.coerceIn(0, size))
     }
     // A future track has no extractor yet. A prefix based on its average rate
     // is only speculative; playback itself never seeks using this estimate.
     if (start == 0L) {
       val to = if (end >= track.duration) size else
-        (size.toDouble() * end / track.duration).toLong() + CHUNK
+        (size.toDouble() * end / track.duration).toLong() + padding
       return Range(track, 0, to.coerceIn(0, size))
     }
     return null
@@ -350,7 +356,7 @@ internal class RollingAudioCache(
 
   fun isNetworkAvailable(): Boolean = connectivity.activeNetwork != null
 
-  /** Run on the player's application thread; only byte transfers run on IO. */
+  /** Read player state on its application thread; plan and transfer on IO. */
   suspend fun prefetch(player: ExoPlayer) {
     val buffer = ByteArray(64 * 1024)
     while (currentCoroutineContext().isActive) {
@@ -379,7 +385,7 @@ internal class RollingAudioCache(
           val ranges = planRanges(index, position)
           synchronized(disk) {
             val evictor = requireNotNull(sharedEvictor)
-            if (tracks.all { evictor.accepts(it.key) }) {
+            if (tracks.filter { it.size > 0 }.all { evictor.accepts(it.key) }) {
               evictor.setWindow(ranges.groupBy { it.track.key }
                   .mapValues { (_, entries) -> entries.map { it.start until it.end } })
             }
@@ -404,7 +410,7 @@ internal class RollingAudioCache(
       val from = if (i == index) position.coerceIn(0, duration.coerceAtLeast(0)) else 0L
       if (duration <= from) continue
       val end = minOf(duration, from + remaining)
-      val planned = range(i, from, end) ?: break
+      val planned = range(i, from, end, CHUNK) ?: break
       planned.let {
         val capped = it.copy(end = minOf(it.end, it.start + byteBudget))
         if (capped.end > capped.start) {
